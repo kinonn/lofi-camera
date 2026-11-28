@@ -1,8 +1,8 @@
 # lofi-camera
 
-ESP32-S3-CAM lo-fi viewfinder: live grayscale camera preview on a
-128×64 SSD1306 OLED, with button-triggered full-resolution JPEG capture to
-microSD.
+ESP32-S3-CAM lo-fi viewfinder: live full-color camera preview on a
+2.0" ST7789V 240×320 SPI TFT, with button-triggered full-resolution JPEG
+capture to microSD.
 
 The host-side [film look lab](tools/film_lab/README.md) prototypes the colour
 looks for those JPEGs before any of them are ported to C++.
@@ -10,7 +10,7 @@ looks for those JPEGs before any of them are ported to C++.
 ## Hardware
 
 - ESP32-S3-CAM (ESP32-S3R8: 8 MB flash, 8 MB octal PSRAM, native USB-C)
-- SSD1306 128×64 OLED (I2C, address `0x3C` / `0x3D`)
+- 2.0" ST7789V 240×320 SPI TFT (3.3 V logic, 8-pin module)
 - Momentary push button (shutter) — the onboard BOOT button is used
 - FAT32-formatted microSD card
 
@@ -20,16 +20,24 @@ Use the silkscreen labels on the ESP32-S3-CAM header.
 
 | Peripheral | ESP32-S3-CAM pin | Notes |
 |---|---|---|
-| OLED SDA | IO41 (GPIO41) | `Wire` at 400 kHz (I2C port 0) |
-| OLED SCL | IO42 (GPIO42) | right-hand header |
-| OLED VCC | 3V3 | **not** 5V (left header) |
-| OLED GND | GND | |
+| TFT SCL (SCK) | IO42 (GPIO42) | hardware SPI (FSPI), 40 MHz |
+| TFT SDA (MOSI) | IO41 (GPIO41) | no MISO: the module is write-only |
+| TFT CS | IO47 (GPIO47) | |
+| TFT DC | IO48 (GPIO48) | data/command select |
+| TFT RES | IO1 (GPIO1) | driven by the firmware during init |
+| TFT BLK | 3V3 | backlight always on, ~60–80 mA — do **not** wire to 5V |
+| TFT VCC | 3V3 | **not** 5V |
+| TFT GND | GND | |
 | Shutter | BOOT (GPIO0) → GND | Onboard button, 10k pull-up, active LOW |
 | Filter button | IO14 (GPIO14) → GND | Momentary, internal pull-up; short press cycles the look, long press toggles the border |
 | microSD | Onboard slot | SD_MMC 1-bit: CLK 39, CMD 38, DATA0 40 |
 
-`Wire` uses I2C port 0; the camera's SCCB is on I2C port 1 in the Arduino
-core's S3 build (`CONFIG_SCCB_HARDWARE_I2C_PORT1`), so the buses don't collide.
+`SPI.begin(TFT_SCK, -1, TFT_MOSI, TFT_CS)` runs **before** `display.init()`:
+Adafruit's init re-calls `SPI.begin()` with no arguments, and the core's
+default FSPI pins on the S3 are GPIO12/11/13 — camera data lines. A bus that
+is already begun keeps its pins. The camera's SCCB stays on I2C port 1 in the
+Arduino core's S3 build (`CONFIG_SCCB_HARDWARE_I2C_PORT1`), so nothing
+collides.
 
 ### Pin constraints (why these pins)
 
@@ -47,8 +55,20 @@ core's S3 build (`CONFIG_SCCB_HARDWARE_I2C_PORT1`), so the buses don't collide.
   reboot the board; holding it through a reset enters ROM download mode.
 - GPIO41/42 are the JTAG MTDI/MTMS pins, so external JTAG is unavailable.
   The built-in USB-Serial-JTAG port (GPIO19/20) still works.
-- GPIO1, 14, 47 and 48 are free header pins. GPIO14 is the filter button;
-  1, 47 and 48 remain unused.
+- GPIO41, 42, 47, 48 and 1 belong to the ST7789; GPIO14 is the filter button.
+
+### Panel notes
+
+- Get the plain **8-pin through-hole** module (GND, VCC, SCL, SDA, RES, DC,
+  CS, BLK). PH2.0-connector variants have the same signals but a different
+  pin order; 7-pin 240×240 modules are a different panel.
+- Backlight is tied to 3.3 V (always on, ~60–80 mA). Fine on USB power; check
+  the board's 3.3 V LDO if running from the JST battery connector.
+- Clone-variance knobs if colours look wrong on the shipped module: colours
+  inverted → `display.invertDisplay(true)` in `setup()`; red/blue swapped →
+  R/B swap in the preview renderer (MADCTL BGR glass). One `pio run` per try.
+- 40 MHz SPI is safe on jumper wires; `TFT_SPI_FREQ` (`40000000L`, `-D`
+  overridable) can go to 80 MHz on short direct wiring.
 - No UART pin is shared with a peripheral: `DBG()` goes to the USB-C CDC
   port, and nothing has to be disconnected to flash.
 
@@ -66,18 +86,18 @@ core's S3 build (`CONFIG_SCCB_HARDWARE_I2C_PORT1`), so the buses don't collide.
   the same `NO SD CARD` wait loop. Re-inserting the card re-mounts and resumes
   automatically — no power cycle.
 - Loop: live preview — the **same SXGA JPEG stream** the stills come from is
-  decoded at 1/8 scale (160×128), luma-converted, aspect-fit to 80×64 and
-  centred on the 128×64 OLED, then rendered by the selected preview mode. An
-  active look is marked with its initial (`S`/`K`/`T`) in the top-right corner,
-  and the preserving border draws a 1 px frame around the panel. The panel runs
-  at 400 kHz I2C and the camera at two frame buffers, so the
-  viewfinder settles at ~5 fps at SXGA; the sensor frame period, not the
-  renderer, is the limit.
+  decoded at 1/8 scale (160×128 RGB565), aspect-fit to 300×240 and centred on
+  the 320×240 landscape ST7789 (XGA/SVGA/VGA fit 320×240 exactly), then
+  pushed as one RGB565 bitmap. An active look is marked with its initial
+  (`S`/`K`/`T`/`P`) in the top-right corner, and the preserving border draws
+  a 1 px frame around the panel. The camera runs at two frame buffers, so the
+  viewfinder still settles at ~5 fps at SXGA — the sensor frame period and the
+  JPEG decode, not the panel push, are the limit.
 - Button press (debounced 50 ms): captures **SXGA (1280×1024) JPEG at
   `jpeg_quality = 6`**, saves as `/img_NNNN.jpg` (next free index, never
   overwritten). Expect roughly 100–140 KB per photo — measured at 0.6–0.8 bpp
   on the OV2640 module; an OV3660 has a different bitrate and colour response.
-  - Success → OLED shows `Saved` + filename for ~0.9 s.
+  - Success → TFT shows `Saved` + filename for ~0.9 s.
   - Failure → `CAM FAILED` (no frame from the sensor) or
     `SD FAILED` (SD write error / filter error).
   - Because preview and capture share one camera configuration, a shot needs
@@ -88,18 +108,18 @@ core's S3 build (`CONFIG_SCCB_HARDWARE_I2C_PORT1`), so the buses don't collide.
 - Filter button on GPIO14: a short press cycles the capture look
   (`NONE → SUPERIA → KODACHROME → TMAX`), a ≥700 ms hold toggles the 24 px
   preserving white border. The selection is applied to the next shot, stored
-  in NVS, and survives a reboot. The OLED shows the new state for ~2 s.
+  in NVS, and survives a reboot. The TFT shows the new state for ~2 s.
   The button is captured by an ISR because the ~5 fps viewfinder loop would
   miss a normal tap if it polled the pin.
 - The sensor runs neutral tone (contrast 0) since it feeds both the preview and
-  the saved JPEG; preview contrast is applied in the Floyd–Steinberg renderer
-  (`DITHER_CONTRAST`, default `130`).
+  the saved JPEG; the color viewfinder shows the sensor's own tone directly —
+  there is no preview-side contrast stage anymore.
 - `AE_LEVEL` in `src/main.cpp` is the auto-exposure bias (-2..+2, 0 neutral);
   lower it if highlights blow out.
 - `CAM_VFLIP` (`1` by default) / `CAM_HMIRROR` (`0` by default) set the sensor
   orientation. The default vertical flip matches the upside-down module mount;
   the horizontal mirror stays off so the scene is not left-right reversed. Both
-  are applied at the sensor, so the OLED preview and the saved JPEGs stay
+  are applied at the sensor, so the TFT preview and the saved JPEGs stay
   consistent. Set both to `0` for a normally oriented module; both `1` gives a
   180° rotation.
 - Viewfinder self-heal is **time-based**: only after `CAM_STALL_MS` (1500 ms)
@@ -110,28 +130,24 @@ core's S3 build (`CONFIG_SCCB_HARDWARE_I2C_PORT1`), so the buses don't collide.
 
 ## Preview renderer
 
-The OLED viewfinder image processing is chosen at **compile time**. Saving
+The TFT viewfinder image processing is chosen at **compile time**. Saving
 full-resolution JPEGs to the SD card is a separate path and never changes.
 
-The firmware supports one renderer: `PREVIEW_MODE_FLOYD_STEINBERG`, using
-serpentine Floyd–Steinberg error diffusion with a threshold of `128` and an
-error-diffusion strength of `0.45`. `DITHER_CONTRAST` (default `130`) applies a
-linear contrast stretch around mid-grey before error diffusion. These settings
-are compile-time tunables and may be overridden with `-D` build flags:
-`FLOYD_STEINBERG_THRESHOLD`, `FLOYD_STEINBERG_STRENGTH`, and
-`DITHER_CONTRAST`. Canny edge detection remains available as a host-side
-`tools/preview_lab/` experiment; it is not compiled into the firmware.
+The firmware supports one renderer: `PREVIEW_MODE_COLOR`. The viewfinder keeps
+the RGB565 output of `jpg2rgb565()` that the old 1-bit path threw away, scales
+it with the shared aspect-fit letterbox (`previewPrepare()` in
+`src/preview.h`), and pushes one 300×240 (SXGA) or 320×240 bitmap per frame.
+`TFT_SPI_FREQ` (default `40000000L`) is `-D` overridable.
 
 **Adding a mode:** create `src/preview_<name>.h` with
-`void <name>Draw(Adafruit_SSD1306&, const PreviewFrame&)`, add its id and
+`void <name>Draw(Adafruit_ST7789&, const PreviewFrame&)`, add its id and
 `#error` guard in `src/preview.h`, and dispatch it from `previewDraw()`. The
-frame arrives already aspect-fit, letterboxed and downscaled, so a renderer
-only has to map `PreviewFrame::px` onto the panel.
+frame arrives already aspect-fit, letterboxed and downscaled (RGB565), so a
+renderer only has to map `PreviewFrame::px` onto the panel.
 
-Measured firmware RAM after replacing ordered dither with Floyd–Steinberg:
-≈ 60 KB (of 512 KB internal SRAM). The renderer uses two 128-float scanline
-error buffers; the unified stream also needs a 160×128 grayscale decode buffer
-plus tjgd's work area.
+Measured firmware RAM: ≈ 213 KB (of 512 KB internal SRAM). The 320×240 RGB565
+canvas (~150 KB) and the 160×128 decode scratch live in PSRAM, allocated once;
+the per-frame allocation rule holds.
 
 ## JPEG filters (SD capture)
 
@@ -190,7 +206,7 @@ Controls (GPIO14 → GND, internal pull-up):
 | Short press | `NONE` → `KODACHROME` → `TMAX` → `PORTRA` → `NONE` |
 | Long press (≥700 ms) | Toggle the 24 px border |
 
-The OLED shows the new look/border for ~2 s. The selection is stored in NVS
+The TFT shows the new look/border for ~2 s. The selection is stored in NVS
 (namespace `lofi`, keys `look` and `border`), so it survives a reboot. Defaults
 are set by `FILTER_DEFAULT_LOOK` (`FILTER_LOOK_TMAX`) and
 `FILTER_DEFAULT_BORDER` (`0`); erase flash and re-upload (`pio run -t erase`
@@ -384,7 +400,7 @@ Known limitations (by design, not bugs):
   the preview pauses while the file is written.
 - SXGA stills need PSRAM: the stream reserves two ~256 KB frame buffers. If
   that allocation fails, the boot ladder (`CAM_MODES` in `src/main.cpp`) steps
-  down to XGA, SVGA and finally VGA on its own, and the OLED reports which
+  down to XGA, SVGA and finally VGA on its own, and the TFT reports which
   mode stuck.
 - Filenames are index-only — there is no RTC, so no timestamps.
 
@@ -402,7 +418,7 @@ pio device monitor -b 115200 -p COM6     # USB CDC serial monitor
 
 Build output with the checked-in flags (runtime filters, USB CDC, `-O3`,
 dual-core stats/look/sharpen):
-RAM 72.1 % (236,236 / 327,680 B), Flash 15.7 % (523,597 / 3,342,336 B).
+RAM 65.2 % (213,540 / 327,680 B), Flash 15.5 % (519,173 / 3,342,336 B).
 
 ### Upload checklist
 
@@ -415,9 +431,9 @@ RAM 72.1 % (236,236 / 327,680 B), Flash 15.7 % (523,597 / 3,342,336 B).
 Declared in `platformio.ini` (auto-installed on first build):
 
 - `adafruit/Adafruit GFX Library`
-- `adafruit/Adafruit SSD1306`
+- `adafruit/Adafruit ST7735 and ST7789 Library`
 
-Framework libraries (no install needed): `Wire`, `FS`, `SD_MMC`,
+Framework libraries (no install needed): `SPI`, `FS`, `SD_MMC`,
 `Preferences`, ESP32 Arduino camera driver (`esp_camera`).
 
 ## Host tools
