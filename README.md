@@ -457,7 +457,7 @@ diagnostics — over the sample captures. It writes an HTML gallery to
 - `src/main.cpp` — firmware: setup, viewfinder loop, SD capture
 - `src/preview.h` — `PREVIEW_MODE` selection, aspect-fit downscale, dispatch
 - `src/preview_types.h` — `PreviewFrame` shared by all renderers
-- `src/preview_floyd_steinberg.h` — serpentine Floyd–Steinberg renderer
+- `src/preview_color.h` — full-color RGB565 renderer (`PREVIEW_MODE_COLOR`)
 - `src/jpeg_filter.h` — runtime look/border JPEG pipeline for SD capture
 - `src/usm_simd.S` — ESP32-S3 PIE dot-product kernel for the look sharpen
 - `platformio.ini` — `esp32-s3-devkitc-1` (8 MB flash, 8 MB OPI PSRAM),
