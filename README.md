@@ -25,7 +25,7 @@ Use the silkscreen labels on the ESP32-S3-CAM header.
 | TFT CS | IO47 (GPIO47) | |
 | TFT DC | IO48 (GPIO48) | data/command select |
 | TFT RES | IO1 (GPIO1) | driven by the firmware during init |
-| TFT BLK | 3V3 | backlight always on, ~60–80 mA — do **not** wire to 5V |
+| TFT BLK | leave unconnected if the module has no BLK pin | floating = backlight on (default); wire to 3V3 only on 8-pin modules (~60–80 mA) |
 | TFT VCC | 3V3 | **not** 5V |
 | TFT GND | GND | |
 | Shutter | BOOT (GPIO0) → GND | Onboard button, 10k pull-up, active LOW |
@@ -59,11 +59,16 @@ collides.
 
 ### Panel notes
 
-- Get the plain **8-pin through-hole** module (GND, VCC, SCL, SDA, RES, DC,
-  CS, BLK). PH2.0-connector variants have the same signals but a different
-  pin order; 7-pin 240×240 modules are a different panel.
-- Backlight is tied to 3.3 V (always on, ~60–80 mA). Fine on USB power; check
-  the board's 3.3 V LDO if running from the JST battery connector.
+- Get the plain through-hole module (GND, VCC, SCL, SDA, RES, DC, CS, plus
+  BLK when the variant has it — 7-pin 240×320 modules without BLK work as-is,
+  see the backlight bullet below). PH2.0-connector variants have the same
+  signals but a different pin order; 7-pin 240×240 modules are a different
+  panel.
+- Backlight: 8-pin modules tie BLK to 3.3 V (always on, ~60–80 mA). Modules
+  without a BLK pin leave it floating — the backlight circuit defaults on.
+  If the panel stays dark, the module exposes LEDA/LEDK instead: LEDA → 3V3
+  through a ~10–22 Ω resistor, LEDK → GND. Fine on USB power; check the
+  board's 3.3 V LDO if running from the JST battery connector.
 - Clone-variance knobs if colours look wrong on the shipped module: colours
   inverted → `display.invertDisplay(true)` in `setup()`; red/blue swapped →
   R/B swap in the preview renderer (MADCTL BGR glass). One `pio run` per try.
