@@ -1,38 +1,38 @@
 #pragma once
 #include <math.h>
 #include <Arduino.h>
-#include <Adafruit_SSD1306.h>
+#include <Adafruit_ST7789.h>
 #include "preview_types.h"
 
 // ---------------------------------------------------------------------------
-// OLED viewfinder image processing, selected at compile time.
+// TFT viewfinder image processing, selected at compile time.
 //
 // Select the supported renderer by setting PREVIEW_MODE in platformio.ini.
-// Floyd-Steinberg is the only firmware renderer; unsupported selections fail
-// below.
+// Full-color RGB565 is the only firmware renderer; unsupported selections
+// fail below.
 //
-// This only affects what is drawn on the OLED. Saving full-resolution JPEGs
+// This only affects what is drawn on the TFT. Saving full-resolution JPEGs
 // to the SD card goes through a completely separate path and is unaffected.
 // ---------------------------------------------------------------------------
-#define PREVIEW_MODE_FLOYD_STEINBERG 1
+#define PREVIEW_MODE_COLOR 1
 
 #ifndef PREVIEW_MODE
-#define PREVIEW_MODE PREVIEW_MODE_FLOYD_STEINBERG
+#define PREVIEW_MODE PREVIEW_MODE_COLOR
 #endif
 
-#if PREVIEW_MODE != PREVIEW_MODE_FLOYD_STEINBERG
-#error "PREVIEW_MODE must be PREVIEW_MODE_FLOYD_STEINBERG"
+#if PREVIEW_MODE != PREVIEW_MODE_COLOR
+#error "PREVIEW_MODE must be PREVIEW_MODE_COLOR"
 #endif
 
-#include "preview_floyd_steinberg.h"
+#include "preview_color.h"
 
 // Downscale `img` to fit the display while preserving aspect ratio, centring
 // the result (letterbox). Nearest-neighbour is deliberate: the source is
 // already close to the target size after the sensor's own binning, and it
-// keeps per-frame cost predictable at ~30 fps.
-inline void previewPrepare(PreviewFrame& f, const uint8_t* img,
+// keeps per-frame cost predictable.
+inline void previewPrepare(PreviewFrame& f, const uint16_t* img,
                            int srcW, int srcH, int screenW, int screenH) {
-  if (srcW <= 0 || srcH <= 0) {
+  if (srcW <= 0 || srcH <= 0 || !img) {
     f.w = 0;
     f.h = 0;
     f.x = 0;
@@ -55,16 +55,16 @@ inline void previewPrepare(PreviewFrame& f, const uint8_t* img,
   f.y = (screenH - dh) / 2;
 
   for (int y = 0; y < dh; y++) {
-    const uint8_t* row = img + (y * srcH / dh) * srcW;
-    uint8_t* dst = f.px + y * dw;
+    const uint16_t* row = img + (y * srcH / dh) * srcW;
+    uint16_t* dst = f.px + y * dw;
     for (int x = 0; x < dw; x++) {
       dst[x] = row[x * srcW / dw];
     }
   }
 }
 
-// Render a prepared frame using the selected mode. Clearing the display and
-// pushing it to the panel stays with the caller, so renderers only draw.
-inline void previewDraw(Adafruit_SSD1306& disp, const PreviewFrame& f) {
-  floydSteinbergDraw(disp, f);
+// Render a prepared frame using the selected mode. Clearing the panel and
+// owning the window writes stays with the caller, so renderers only draw.
+inline void previewDraw(Adafruit_ST7789& disp, const PreviewFrame& f) {
+  colorDraw(disp, f);
 }
