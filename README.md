@@ -94,13 +94,14 @@ collides.
   the same `NO SD CARD` wait loop. Re-inserting the card re-mounts and resumes
   automatically — no power cycle.
 - Loop: live preview — the **same SXGA JPEG stream** the stills come from is
-  decoded at 1/8 scale (160×128 RGB565, one sample per 8×8 block), tone-curved
-  for the panel, aspect-fit and centred in a 200×160 box on the 320×240
-  landscape ST7789. An active look is marked with its initial
-  (`S`/`K`/`T`/`P`) in the top-right corner, and the preserving border draws
-  a 1 px frame around the panel. Measured ~4.9 fps: the SXGA stream tops out
-  at 7.4 fps (sensor) and the 1/8 decode costs ~136 ms per frame; the panel
-  push (~20 ms) is not the limit.
+  copied into PSRAM and decoded at 1/8 scale (160×128 RGB565, one sample per
+  8×8 block) by a persistent core-0 worker, tone-curved for the panel,
+  aspect-fit and centred in a 200×160 box on the 320×240 landscape ST7789.
+  An active look is marked with its initial (`S`/`K`/`T`/`P`) in the
+  top-right corner, and the preserving border draws a 1 px frame around the
+  panel. Measured with the overlap: loop ~7.3 fps, drawn frames ~6.5 fps; the
+  sensor's SXGA ceiling is 7.4 fps and the decode itself (~146 ms in the
+  worker) is now the limiting stage, not the panel push (~20 ms).
 - Button press (debounced 50 ms): captures **SXGA (1280×1024) JPEG at
   `jpeg_quality = 6`**, saves as `/img_NNNN.jpg` (next free index, never
   overwritten). Expect roughly 100–140 KB per photo — measured at 0.6–0.8 bpp
@@ -149,16 +150,19 @@ the 320×240 panel** (`PREVIEW_DRAW_W/H`, `-D` overridable; the uncovered
 border stays black from the boot fill). `TFT_SPI_FREQ` (default `40000000L`)
 is `-D` overridable too.
 
-**Why the viewfinder is ~5 fps (measured on the S3):** the shared SXGA q6 JPEG
-stream caps the sensor at 7.4 fps (decode disabled). Decoding it at 1/8 costs
-~136 ms of entropy-decode work (the scale only shrinks the IDCT), and the
-scale+push costs ~20 ms, so the loop lands at ~4.9 fps. The 1/8 decode emits
-one sample per 8×8 JPEG block (the block average), which flattens the
-histogram — hence the tone stage below. `PREVIEW_DECODE_DIV` can be set to `4`
-to keep 2×2 samples per block (visibly sharper) at a frame rate measured as
-unusable, so the default stays `8`. The only real fps lever is the camera
-framesize (`CAM_FRAMESIZE`): XGA measured 9.2 fps but halves the still
-resolution, so SXGA is the default.
+**Decode pipeline (why the viewfinder is ~6.5 fps, measured on the S3):**
+decoding SXGA q6 on the loop core costs ~136 ms — as long as the sensor's
+frame period (~135 ms) — so in-thread decoding serialised the two and capped
+the preview at ~4.9 fps. A persistent core-0 worker (`src/preview_worker.h`)
+now decodes while the loop draws: the loop copies each JPEG into one PSRAM
+scratch buffer (~3 ms), returns the camera buffer immediately, and draws the
+newest of three decoded RGB565 slots. Measured: loop ~7.3 fps, drawn frames
+~6.5 fps; the worker's decode is ~146 ms (it shares core 0 with the camera
+driver task), which makes it the limiting stage. The sensor alone tops out at
+7.4 fps, so further decode speedup would only close ~1 fps. `PREVIEW_DECODE_DIV`
+can be set to `4` for visibly more detail at a frame rate measured as
+unusable; the default stays `8`. A 1/4 or 1/8 decode is entropy-bound, so
+vectorising the colour/IDCT stage (PIE/SIMD) buys nothing here.
 
 **Preview tone:** `PREVIEW_CONTRAST` (percent, default `130`, `100` = off, max
 `150`) applies an S-curve to the RGB565 data right after decode, per-channel
@@ -452,7 +456,7 @@ pio device monitor -b 115200 -p COM6     # USB CDC serial monitor
 
 Build output with the checked-in flags (runtime filters, USB CDC, `-O3`,
 dual-core stats/look/sharpen):
-RAM 65.2 % (213,668 / 327,680 B), Flash 15.5 % (519,633 / 3,342,336 B).
+RAM 65.2 % (213,748 / 327,680 B), Flash 15.6 % (520,549 / 3,342,336 B).
 
 ### Upload checklist
 

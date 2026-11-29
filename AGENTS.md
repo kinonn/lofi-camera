@@ -55,13 +55,17 @@ changing firmware.
   data is untouched, but `NONE` output is no longer byte-identical at the file
   level. Keep these fields in sync when a pipeline stage or look is added.
 - No per-frame or per-shot heap allocation. Use `static`/file-scope buffers
-  (`PreviewFrame`, the once-allocated `previewRgb`). The dual-core worker task
-  and its semaphores are allocated once, not per shot.
+  (`PreviewFrame`, the once-allocated preview copy buffer and decoded slots).
+  The dual-core worker task and its semaphores are allocated once, not per
+  shot.
 - Dual-core split: stats, look and sharpen run on both cores when
   `JPEG_FILTER_DUALCORE` is `1` (default). The worker is one persistent core-0
-  task, never one per shot. Sharpen rewrites the canvas in place, so its two
-  bands must read the 2R boundary rows from the halo copy; wider kernels
-  (rad > 3) keep the single-core sharpen. Decode and encode stay single-core.
+  task, never one per shot. The viewfinder JPEG decode is a second persistent
+  core-0 task (`src/preview_worker.h`): the loop copies each frame into PSRAM
+  and draws the previous decoded slot, so sensor capture and decode overlap.
+  Sharpen rewrites the canvas in place, so its two bands must read the 2R
+  boundary rows from the halo copy; wider kernels (rad > 3) keep the
+  single-core sharpen. Decode and encode stay single-core.
 
 ## Conventions
 
