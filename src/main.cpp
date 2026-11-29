@@ -69,14 +69,31 @@
 #define SCREEN_WIDTH 320
 #define SCREEN_HEIGHT 240
 
+// Drawn preview size, independent of the camera stream. The stream stays SXGA
+// (stills share it), so a smaller drawn image cuts only the costs we own: the
+// nearest-neighbour scale loop and the SPI push. 2/3 of the full 300x240 fit;
+// the uncovered border stays black from the initial fillScreen (nothing is
+// cleared per frame). Raise back toward 320x240 if fps turns out not to be
+// the binding constraint.
+#ifndef PREVIEW_DRAW_W
+#define PREVIEW_DRAW_W 200
+#endif
+#ifndef PREVIEW_DRAW_H
+#define PREVIEW_DRAW_H 160
+#endif
+#if PREVIEW_DRAW_W < 32 || PREVIEW_DRAW_W > PREVIEW_MAX_W || \
+    PREVIEW_DRAW_H < 32 || PREVIEW_DRAW_H > PREVIEW_MAX_H
+#error "PREVIEW_DRAW_W/H must fit inside the PreviewFrame canvas (320x240)"
+#endif
+
 // Debug logging goes to the native USB-C CDC port (ARDUINO_USB_CDC_ON_BOOT),
 // so it shares a pin with nothing and no longer has to be compiled out.
 #define DBG_ENABLED 1
 #define DBG(...) do { if (DBG_ENABLED) Serial.printf(__VA_ARGS__); } while (0)
 
 // Auto-exposure target bias: -2 (darker) .. +2 (brighter), 0 = neutral.
-// The 1-bit error-diffused preview is very high contrast, so -1 often keeps
-// highlights from blowing out; the JPEG stills use the same setting.
+// Shared by the preview and the stills (one sensor), so changes affect the
+// saved JPEGs too; lower it if highlights blow out.
 #define AE_LEVEL 0
 
 // Still JPEG quality, esp32-camera scale 0-63 (lower = better and larger).
@@ -449,22 +466,43 @@ static bool cameraStart(const char** chosenName) {
 #endif
 
 // --- Viewfinder decode -----------------------------------------------------
-// SXGA JPEG -> 1/8 scale (160x128) RGB565, using the library's jpg2rgb565()
+// SXGA JPEG -> RGB565 at a fixed scale, using the library's jpg2rgb565()
 // helper -- the path the official examples use -- instead of a hand-rolled
 // esp_jpg_decode() callback pair. The decoder's RGB565 word keeps R in the
 // high 5 bits, G in the middle 6 and B in the low 5; drawRGBBitmap sends the
 // words MSB-first, so R lands in the ST7789's high byte -- the conventions
 // match and the buffer reaches the panel unswapped.
-#define PREVIEW_DECODE_W 160
-#define PREVIEW_DECODE_H 128
+//
+// Scale matters for perceived contrast: at 1/8 the decoder (tjpgd) emits ONE
+// sample per 8x8 block -- the DC block average -- so local contrast is
+// averaged away. 1/4 keeps 2x2 samples per block and visibly restores detail,
+// but measured on the S3 it drops the viewfinder to an unusable frame rate
+// (the whole loop is ~5 fps at SXGA), so the default stays at 1/8 and the
+// flatness is compensated by PREVIEW_CONTRAST in preview.h instead.
+// Picked with a macro because JPG_SCALE_* are enum values, not #defines.
+#ifndef PREVIEW_DECODE_DIV
+#define PREVIEW_DECODE_DIV 8
+#endif
+#if PREVIEW_DECODE_DIV == 8
+#define PREVIEW_JPG_SCALE JPG_SCALE_8X
+#elif PREVIEW_DECODE_DIV == 4
+#define PREVIEW_JPG_SCALE JPG_SCALE_4X
+#else
+#error "PREVIEW_DECODE_DIV must be 4 or 8"
+#endif
 
-static uint8_t* previewRgb = nullptr;  // RGB565 scratch, 40 KB, allocated once
+// Scratch size for the largest runtime mode (SXGA 1280x1024); the camera
+// ladder can drop to smaller modes, which decode into the same buffer.
+#define PREVIEW_DECODE_W (1280 / PREVIEW_DECODE_DIV)
+#define PREVIEW_DECODE_H (1024 / PREVIEW_DECODE_DIV)
+
+static uint8_t* previewRgb = nullptr;  // RGB565 scratch, allocated once
 static int previewSrcW = 0;
 static int previewSrcH = 0;
 
 static bool decodePreviewColor(const camera_fb_t* fb) {
-  const int w = (int)fb->width / 8;
-  const int h = (int)fb->height / 8;
+  const int w = (int)fb->width / PREVIEW_DECODE_DIV;
+  const int h = (int)fb->height / PREVIEW_DECODE_DIV;
   if (w <= 0 || h <= 0) return false;
   if (w > PREVIEW_DECODE_W || h > PREVIEW_DECODE_H) return false;
 
@@ -474,7 +512,12 @@ static bool decodePreviewColor(const camera_fb_t* fb) {
     if (!previewRgb) return false;
   }
 
-  if (!jpg2rgb565(fb->buf, fb->len, previewRgb, JPG_SCALE_8X)) return false;
+  if (!jpg2rgb565(fb->buf, fb->len, previewRgb, PREVIEW_JPG_SCALE)) return false;
+
+  // Compensate the block-average decode's flat histogram before the panel
+  // sees it. Preview only; the still pipeline never reads this buffer.
+  previewToneInit();
+  previewToneApply((uint16_t*)previewRgb, w * h);
 
   previewSrcW = w;
   previewSrcH = h;
@@ -492,8 +535,12 @@ void drawPreview(const uint16_t* img, int w, int h) {
                                     sizeof(uint16_t));
     if (!frame.px) return;
   }
-  previewPrepare(frame, img, w, h, SCREEN_WIDTH, SCREEN_HEIGHT);
+  previewPrepare(frame, img, w, h, PREVIEW_DRAW_W, PREVIEW_DRAW_H);
   if (frame.w <= 0 || frame.h <= 0) return;
+  // previewPrepare centres inside the drawing box; offset the box itself so
+  // it sits centred on the panel.
+  frame.x += (SCREEN_WIDTH - PREVIEW_DRAW_W) / 2;
+  frame.y += (SCREEN_HEIGHT - PREVIEW_DRAW_H) / 2;
   previewDraw(display, frame);
 
   // The saved-border state and active look belong to the JPEG pipeline, but
@@ -912,7 +959,8 @@ void streamFrame() {
     esp_camera_fb_return(fb);
     return;
   }
-  // Decode at 1/8 scale and draw -- tens of ms per frame on a 240 MHz core.
+  // Decode at 1/8 scale and draw -- ~136 ms decode + ~20 ms draw per frame on
+  // the S3 (measured), so the viewfinder lands at ~5 fps on the SXGA stream.
 #if PREVIEW_DECODE_ENABLED
   // Marker: if the panel shows this and then resets, the frame grab worked and
   // the decoder is the culprit.

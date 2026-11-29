@@ -26,6 +26,57 @@
 
 #include "preview_color.h"
 
+// Preview tone. The 1/8 viewfinder decode is a block average: its histogram
+// sits compressed around mid-grey, which reads as washed out on the panel.
+// The old 1-bit pipeline compensated with DITHER_CONTRAST for the same
+// reason; this is the colour equivalent. A mild S-curve (no clipping) is
+// applied to the RGB565 data right after decode, so saved JPEGs are never
+// touched. Percent scale: 100 = off, 130 = default (mid-grey slope ~1.3,
+// matching the old dither strength). Monotonic up to 150.
+#ifndef PREVIEW_CONTRAST
+#define PREVIEW_CONTRAST 130
+#endif
+#if PREVIEW_CONTRAST < 100 || PREVIEW_CONTRAST > 150
+#error "PREVIEW_CONTRAST must be 100..150 (percent)"
+#endif
+
+static uint8_t previewToneR[32];
+static uint8_t previewToneG[64];
+static uint8_t previewToneB[32];
+static bool previewToneReady = false;
+
+// One S-curve point: y = t + k*t*(1-t)*(2t-1), mapped back to `maxV` levels.
+// k = (PREVIEW_CONTRAST - 100)/50 caps at 1, where the curve stays monotonic.
+static inline float previewTonePoint(float t) {
+  const float k = (PREVIEW_CONTRAST - 100) / 50.0f;
+  return t + k * t * (1.0f - t) * (2.0f * t - 1.0f);
+}
+
+// Build the per-channel lookup tables once at boot (128 entries total).
+static inline void previewToneInit(void) {
+  if (previewToneReady) return;
+  for (int i = 0; i < 32; i++) {
+    const uint8_t v = (uint8_t)lroundf(previewTonePoint(i / 31.0f) * 31.0f);
+    previewToneR[i] = v;
+    previewToneB[i] = v;
+  }
+  for (int i = 0; i < 64; i++) {
+    previewToneG[i] = (uint8_t)lroundf(previewTonePoint(i / 63.0f) * 63.0f);
+  }
+  previewToneReady = true;
+}
+
+// Remap a decoded RGB565 buffer in place. Three masked lookups per pixel.
+static inline void previewToneApply(uint16_t* px, int count) {
+  if (PREVIEW_CONTRAST == 100) return;
+  for (int i = 0; i < count; i++) {
+    const uint16_t v = px[i];
+    px[i] = (uint16_t)((previewToneR[(v >> 11) & 0x1F] << 11) |
+                       (previewToneG[(v >> 5) & 0x3F] << 5) |
+                       previewToneB[v & 0x1F]);
+  }
+}
+
 // Downscale `img` to fit the display while preserving aspect ratio, centring
 // the result (letterbox). Nearest-neighbour is deliberate: the source is
 // already close to the target size after the sensor's own binning, and it
