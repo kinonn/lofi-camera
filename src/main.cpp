@@ -32,8 +32,8 @@
 //   pins, so external JTAG is unavailable (USB-Serial-JTAG still works).
 //   Wiring (2.0" ST7789V SPI module, silkscreen labels on the header):
 //   TFT SCL -> IO42, TFT SDA -> IO41, CS -> IO47, DC -> IO48, RES -> IO1,
-//     BLK -> 3V3 if the module breaks it out, otherwise leave floating
-//     (backlight defaults on; ~60-80 mA), VCC -> 3V3, GND -> GND.
+//     VDD -> 3V3, GND -> GND. The 7-pin breakout hardwires the LEDA/LEDK
+//     backlight on its PCB -- there is no BLK pin and nothing to connect.
 //   Button: the onboard BOOT button (GPIO0, 10k pull-up) is the shutter.
 //     GPIO0 is sampled only at reset; pressing it at runtime is just a GPIO
 //     read. Holding it through a reset enters ROM download mode.

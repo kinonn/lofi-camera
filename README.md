@@ -25,7 +25,7 @@ Use the silkscreen labels on the ESP32-S3-CAM header.
 | TFT CS | IO47 (GPIO47) | |
 | TFT DC | IO48 (GPIO48) | data/command select |
 | TFT RES | IO1 (GPIO1) | driven by the firmware during init |
-| TFT BLK | leave unconnected if the module has no BLK pin | floating = backlight on (default); wire to 3V3 only on 8-pin modules (~60–80 mA) |
+| TFT BLK / LEDA | not exposed on 7-pin breakouts | 8-pin modules: BLK floating = on. LEDA/LEDK modules: ~5 Ω in series. This breakout hardwires the backlight — nothing to connect |
 | TFT VCC | 3V3 | **not** 5V |
 | TFT GND | GND | |
 | Shutter | BOOT (GPIO0) → GND | Onboard button, 10k pull-up, active LOW |
@@ -59,16 +59,19 @@ collides.
 
 ### Panel notes
 
-- Get the plain through-hole module (GND, VCC, SCL, SDA, RES, DC, CS, plus
-  BLK when the variant has it — 7-pin 240×320 modules without BLK work as-is,
-  see the backlight bullet below). PH2.0-connector variants have the same
-  signals but a different pin order; 7-pin 240×240 modules are a different
-  panel.
-- Backlight: 8-pin modules tie BLK to 3.3 V (always on, ~60–80 mA). Modules
-  without a BLK pin leave it floating — the backlight circuit defaults on.
-  If the panel stays dark, the module exposes LEDA/LEDK instead: LEDA → 3V3
-  through a ~10–22 Ω resistor, LEDK → GND. Fine on USB power; check the
-  board's 3.3 V LDO if running from the JST battery connector.
+- Get the plain through-hole/FPC breakout module (GND, VDD, RS, CS, SCLK,
+  SDIN, RES on the 7-pin variant; 8-pin variants add BLK). PH2.0-connector
+  variants have the same signals but a different pin order; 7-pin 240×240
+  modules are a different panel.
+- The 7-pin breakout (this build) exposes only VDD, GND, RS, CS, SCLK, SDIN,
+  RES — the ST7789 is the GMT020-01 (normally black IPS, 400 cd/m²) and its
+  LEDA/LEDK backlight is hardwired on the breakout PCB. Brightness is fixed;
+  there is no BLK pin and no way to dim or PWM it without rework.
+- 8-pin modules tie BLK to 3.3 V (always on, ~60–80 mA); BLK floating also
+  defaults on. If a module exposes LEDA/LEDK instead: LEDA → 3V3 through a
+  ~5–22 Ω resistor, LEDK → GND (the reference design uses 5 Ω). Fine on USB
+  power; check the board's 3.3 V LDO if running from the JST battery
+  connector.
 - Clone-variance knobs if colours look wrong on the shipped module: colours
   inverted → `display.invertDisplay(true)` in `setup()`; red/blue swapped →
   R/B swap in the preview renderer (MADCTL BGR glass). One `pio run` per try.
