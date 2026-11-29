@@ -9,6 +9,7 @@
 #include "SD_MMC.h"
 #include "FS.h"
 #include "preview.h"
+#include "preview_worker.h"
 #include "jpeg_filter.h"
 #include "exif.h"
 #include "img_converters.h"
@@ -148,6 +149,7 @@
 Adafruit_ST7789 display(&SPI, TFT_CS, TFT_DC, TFT_RST);
 
 unsigned long frames = 0;
+unsigned long draws = 0;
 unsigned long lastFpsT = 0;
 bool sdReady = false;
 bool tftReady = false;
@@ -473,64 +475,11 @@ static bool cameraStart(const char** chosenName) {
 #define PREVIEW_DECODE_ENABLED 1
 #endif
 
-// --- Viewfinder decode -----------------------------------------------------
-// SXGA JPEG -> RGB565 at a fixed scale, using the library's jpg2rgb565()
-// helper -- the path the official examples use -- instead of a hand-rolled
-// esp_jpg_decode() callback pair. The decoder's RGB565 word keeps R in the
-// high 5 bits, G in the middle 6 and B in the low 5; drawRGBBitmap sends the
-// words MSB-first, so R lands in the ST7789's high byte -- the conventions
-// match and the buffer reaches the panel unswapped.
-//
-// Scale matters for perceived contrast: at 1/8 the decoder (tjpgd) emits ONE
-// sample per 8x8 block -- the DC block average -- so local contrast is
-// averaged away. 1/4 keeps 2x2 samples per block and visibly restores detail,
-// but measured on the S3 it drops the viewfinder to an unusable frame rate
-// (the whole loop is ~5 fps at SXGA), so the default stays at 1/8 and the
-// flatness is compensated by PREVIEW_CONTRAST in preview.h instead.
-// Picked with a macro because JPG_SCALE_* are enum values, not #defines.
-#ifndef PREVIEW_DECODE_DIV
-#define PREVIEW_DECODE_DIV 8
-#endif
-#if PREVIEW_DECODE_DIV == 8
-#define PREVIEW_JPG_SCALE JPG_SCALE_8X
-#elif PREVIEW_DECODE_DIV == 4
-#define PREVIEW_JPG_SCALE JPG_SCALE_4X
-#else
-#error "PREVIEW_DECODE_DIV must be 4 or 8"
-#endif
-
-// Scratch size for the largest runtime mode (SXGA 1280x1024); the camera
-// ladder can drop to smaller modes, which decode into the same buffer.
-#define PREVIEW_DECODE_W (1280 / PREVIEW_DECODE_DIV)
-#define PREVIEW_DECODE_H (1024 / PREVIEW_DECODE_DIV)
-
-static uint8_t* previewRgb = nullptr;  // RGB565 scratch, allocated once
-static int previewSrcW = 0;
-static int previewSrcH = 0;
-
-static bool decodePreviewColor(const camera_fb_t* fb) {
-  const int w = (int)fb->width / PREVIEW_DECODE_DIV;
-  const int h = (int)fb->height / PREVIEW_DECODE_DIV;
-  if (w <= 0 || h <= 0) return false;
-  if (w > PREVIEW_DECODE_W || h > PREVIEW_DECODE_H) return false;
-
-  if (!previewRgb) {
-    previewRgb = (uint8_t*)ps_malloc((size_t)PREVIEW_DECODE_W *
-                                     PREVIEW_DECODE_H * sizeof(uint16_t));
-    if (!previewRgb) return false;
-  }
-
-  if (!jpg2rgb565(fb->buf, fb->len, previewRgb, PREVIEW_JPG_SCALE)) return false;
-
-  // Compensate the block-average decode's flat histogram before the panel
-  // sees it. Preview only; the still pipeline never reads this buffer.
-  previewToneInit();
-  previewToneApply((uint16_t*)previewRgb, w * h);
-
-  previewSrcW = w;
-  previewSrcH = h;
-  return true;
-}
+// SXGA JPEG -> RGB565 viewfinder frames are produced by the persistent core-0
+// decode worker (src/preview_worker.h): the loop copies the frame into PSRAM
+// and returns the camera buffer immediately, so sensor capture and JPEG
+// decode overlap instead of serialising. The RGB565 word layout is noted
+// there; drawRGBBitmap sends it MSB-first, which is what the ST7789 expects.
 
 // Draw one decoded frame on the TFT. Downscaling and letterboxing are shared
 // by every mode; the image processing itself is selected at compile time via
@@ -973,9 +922,12 @@ void streamFrame() {
   if (tftReady && panelNeedsClear) {
     display.fillScreen(ST77XX_BLACK);
     panelNeedsClear = false;
+    // Frames decoded before the blank must not flash onto the clean panel.
+    previewWorkerDiscard();
   }
-  // Decode at 1/8 scale and draw -- ~136 ms decode + ~20 ms draw per frame on
-  // the S3 (measured), so the viewfinder lands at ~5 fps on the SXGA stream.
+  // Hand the frame to the core-0 decode worker. The copy happens here and the
+  // camera buffer is returned immediately, so the sensor never waits on the
+  // decode (which is as long as the sensor's frame period).
 #if PREVIEW_DECODE_ENABLED
   // Marker: if the panel shows this and then resets, the frame grab worked and
   // the decoder is the culprit.
@@ -984,18 +936,31 @@ void streamFrame() {
     firstFrameShown = true;
     showText("Frame OK", "decoding...");
   }
-  if (decodePreviewColor(fb)) {
-    drawPreview((const uint16_t*)previewRgb, previewSrcW, previewSrcH);
-  }
+  previewWorkerSubmit(fb);
 #endif
   esp_camera_fb_return(fb);
+
+  // Draw the newest finished frame if the worker has one; skip otherwise.
+#if PREVIEW_DECODE_ENABLED
+  int w = 0, h = 0;
+  const uint16_t* px = previewWorkerClaim(&w, &h);
+  if (px) {
+    // Tone is applied on this side so the worker's cycle stays pure decode.
+    previewToneApply((uint16_t*)px, w * h);
+    drawPreview(px, w, h);
+    previewWorkerRelease();
+    draws++;
+  }
+#endif
 
   frames++;
   unsigned long now = millis();
   if (now - lastFpsT >= 5000) {
     float fps = (float)frames * 1000.0f / (float)(now - lastFpsT);
-    DBG("TFT viewfinder: %.1f fps\n", fps);
+    float dfps = (float)draws * 1000.0f / (float)(now - lastFpsT);
+    DBG("TFT viewfinder: %.1f fps (draw %.1f/s)\n", fps, dfps);
     frames = 0;
+    draws = 0;
     lastFpsT = now;
   }
 }
@@ -1041,6 +1006,12 @@ void setup() {
   display.setSPISpeed(TFT_SPI_FREQ);
   display.fillScreen(ST77XX_BLACK);
   tftReady = true;
+  // Start the persistent decode worker once. It allocates its PSRAM buffers
+  // here; a failure leaves the viewfinder image off but the camera, shutter
+  // and SD path fully usable.
+  if (!previewWorkerStart()) {
+    DBG("Preview worker alloc failed -- no viewfinder image\n");
+  }
   // Clone-variance knobs, only if the shipped module misbehaves (see README):
   //   display.invertDisplay(true);      // inverted colours on some clones
   //   renderer-side R/B swap            // R/B swapped (MADCTL BGR glass)
