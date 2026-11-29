@@ -145,11 +145,12 @@ full-resolution JPEGs to the SD card is a separate path and never changes.
 The firmware supports one renderer: `PREVIEW_MODE_COLOR`. The viewfinder keeps
 the RGB565 output of `jpg2rgb565()` that the old 1-bit path threw away, scales
 it with the shared aspect-fit letterbox (`previewPrepare()` in
-`src/preview.h`), and pushes one bitmap per frame in a **full-panel 320×240
-box** (`PREVIEW_DRAW_W/H`, `-D` overridable) — SXGA's 5:4 frame fills 300×240,
-4:3 fallback modes fill the whole panel. `TFT_SPI_FREQ` (default `40000000L`)
-is `-D` overridable too. Draw size is free while the pipeline is decode-bound;
-it would only start costing fps past ~230 k pixels, far beyond this panel.
+`src/preview.h`), and pushes one bitmap per frame in a **288×216 box (90 % of
+the 320×240 panel)** (`PREVIEW_DRAW_W/H`, `-D` overridable) — SXGA's 5:4 frame
+draws 270×216 inside it, 4:3 fallback modes fill the box. `TFT_SPI_FREQ`
+(default `40000000L`) is `-D` overridable too. Draw size is free while the
+pipeline is decode-bound; it would only start costing fps past ~230 k pixels,
+far beyond this panel.
 
 **Decode pipeline (measured on the S3):** decoding SXGA q6 on the loop core
 cost ~136 ms for a light scene — as long as the sensor's frame period
