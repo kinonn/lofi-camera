@@ -151,6 +151,12 @@ unsigned long frames = 0;
 unsigned long lastFpsT = 0;
 bool sdReady = false;
 bool tftReady = false;
+// Status screens (showText / showFilterToast) write straight to the panel and
+// the ST7789 has no framebuffer: the preview only redraws its 200x160 box, so
+// status text that reached the black surround would linger. This flag forces
+// one full blank on the next streamed frame. Starts true so boot text cannot
+// survive into the first preview frame.
+bool panelNeedsClear = true;
 bool btnPrev = true;  // pull-up idle HIGH
 
 // Runtime filter selection lives in NVS so the last look/border survives a
@@ -195,6 +201,7 @@ static void centeredText(const char* s, int y, uint8_t size) {
 void showText(const char* l1, const char* l2 = nullptr, const char* l3 = nullptr) {
   DBG("[TFT] %s %s %s\n", l1, l2 ? l2 : "", l3 ? l3 : "");
   if (!tftReady) return;
+  panelNeedsClear = true;
   display.fillScreen(ST77XX_BLACK);
   display.setTextColor(ST77XX_WHITE);
 
@@ -221,6 +228,7 @@ void showText(const char* l1, const char* l2 = nullptr, const char* l3 = nullptr
 static void showFilterToast(const char* name, bool borderOn) {
   DBG("[TFT] %s Border %s\n", name, borderOn ? "on" : "off");
   if (!tftReady) return;
+  panelNeedsClear = true;
   display.fillScreen(ST77XX_BLACK);
   display.setTextColor(ST77XX_WHITE);
 
@@ -958,6 +966,13 @@ void streamFrame() {
     DBG("Unexpected format %d\n", (int)fb->format);
     esp_camera_fb_return(fb);
     return;
+  }
+  // A status screen or toast may still be on the panel, and the preview only
+  // covers its 200x160 box. Blank once before the next preview frame; the
+  // flag is set by showText()/showFilterToast() and cleared here.
+  if (tftReady && panelNeedsClear) {
+    display.fillScreen(ST77XX_BLACK);
+    panelNeedsClear = false;
   }
   // Decode at 1/8 scale and draw -- ~136 ms decode + ~20 ms draw per frame on
   // the S3 (measured), so the viewfinder lands at ~5 fps on the SXGA stream.

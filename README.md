@@ -166,6 +166,13 @@ via 32/64/32-entry lookup tables built once at boot. It compensates the
 block-average flatness — the colour equivalent of the old dither path's
 `DITHER_CONTRAST` — and never touches the saved JPEGs.
 
+**Status-screen cleanup:** the panel is immediate-mode with no framebuffer, and
+the preview only redraws its 200×160 box, so text from `showText()` /
+`showFilterToast()` that landed in the black surround would linger. Those
+screens set a dirty flag; the next streamed frame blanks the whole panel once
+(`fillScreen`, ~30 ms) before drawing. That is what makes a toast disappear
+completely when the viewfinder resumes.
+
 **Adding a mode:** create `src/preview_<name>.h` with
 `void <name>Draw(Adafruit_ST7789&, const PreviewFrame&)`, add its id and
 `#error` guard in `src/preview.h`, and dispatch it from `previewDraw()`. The
