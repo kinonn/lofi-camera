@@ -94,13 +94,13 @@ collides.
   the same `NO SD CARD` wait loop. Re-inserting the card re-mounts and resumes
   automatically — no power cycle.
 - Loop: live preview — the **same SXGA JPEG stream** the stills come from is
-  decoded at 1/8 scale (160×128 RGB565), aspect-fit to 300×240 and centred on
-  the 320×240 landscape ST7789 (XGA/SVGA/VGA fit 320×240 exactly), then
-  pushed as one RGB565 bitmap. An active look is marked with its initial
+  decoded at 1/8 scale (160×128 RGB565, one sample per 8×8 block), tone-curved
+  for the panel, aspect-fit and centred in a 200×160 box on the 320×240
+  landscape ST7789. An active look is marked with its initial
   (`S`/`K`/`T`/`P`) in the top-right corner, and the preserving border draws
-  a 1 px frame around the panel. The camera runs at two frame buffers, so the
-  viewfinder still settles at ~5 fps at SXGA — the sensor frame period and the
-  JPEG decode, not the panel push, are the limit.
+  a 1 px frame around the panel. Measured ~4.9 fps: the SXGA stream tops out
+  at 7.4 fps (sensor) and the 1/8 decode costs ~136 ms per frame; the panel
+  push (~20 ms) is not the limit.
 - Button press (debounced 50 ms): captures **SXGA (1280×1024) JPEG at
   `jpeg_quality = 6`**, saves as `/img_NNNN.jpg` (next free index, never
   overwritten). Expect roughly 100–140 KB per photo — measured at 0.6–0.8 bpp
@@ -144,8 +144,27 @@ full-resolution JPEGs to the SD card is a separate path and never changes.
 The firmware supports one renderer: `PREVIEW_MODE_COLOR`. The viewfinder keeps
 the RGB565 output of `jpg2rgb565()` that the old 1-bit path threw away, scales
 it with the shared aspect-fit letterbox (`previewPrepare()` in
-`src/preview.h`), and pushes one 300×240 (SXGA) or 320×240 bitmap per frame.
-`TFT_SPI_FREQ` (default `40000000L`) is `-D` overridable.
+`src/preview.h`), and pushes one bitmap per frame in a **200×160 box centred on
+the 320×240 panel** (`PREVIEW_DRAW_W/H`, `-D` overridable; the uncovered
+border stays black from the boot fill). `TFT_SPI_FREQ` (default `40000000L`)
+is `-D` overridable too.
+
+**Why the viewfinder is ~5 fps (measured on the S3):** the shared SXGA q6 JPEG
+stream caps the sensor at 7.4 fps (decode disabled). Decoding it at 1/8 costs
+~136 ms of entropy-decode work (the scale only shrinks the IDCT), and the
+scale+push costs ~20 ms, so the loop lands at ~4.9 fps. The 1/8 decode emits
+one sample per 8×8 JPEG block (the block average), which flattens the
+histogram — hence the tone stage below. `PREVIEW_DECODE_DIV` can be set to `4`
+to keep 2×2 samples per block (visibly sharper) at a frame rate measured as
+unusable, so the default stays `8`. The only real fps lever is the camera
+framesize (`CAM_FRAMESIZE`): XGA measured 9.2 fps but halves the still
+resolution, so SXGA is the default.
+
+**Preview tone:** `PREVIEW_CONTRAST` (percent, default `130`, `100` = off, max
+`150`) applies an S-curve to the RGB565 data right after decode, per-channel
+via 32/64/32-entry lookup tables built once at boot. It compensates the
+block-average flatness — the colour equivalent of the old dither path's
+`DITHER_CONTRAST` — and never touches the saved JPEGs.
 
 **Adding a mode:** create `src/preview_<name>.h` with
 `void <name>Draw(Adafruit_ST7789&, const PreviewFrame&)`, add its id and
@@ -426,7 +445,7 @@ pio device monitor -b 115200 -p COM6     # USB CDC serial monitor
 
 Build output with the checked-in flags (runtime filters, USB CDC, `-O3`,
 dual-core stats/look/sharpen):
-RAM 65.2 % (213,540 / 327,680 B), Flash 15.5 % (519,173 / 3,342,336 B).
+RAM 65.2 % (213,668 / 327,680 B), Flash 15.5 % (519,633 / 3,342,336 B).
 
 ### Upload checklist
 
