@@ -1,14 +1,15 @@
 #include <Arduino.h>
-#include <Wire.h>
+#include <SPI.h>
 #include <Preferences.h>
 #include <Adafruit_GFX.h>
-#include <Adafruit_SSD1306.h>
+#include <Adafruit_ST7789.h>
 #include "driver/gpio.h"
 #include "esp_timer.h"
 #include "esp_camera.h"
 #include "SD_MMC.h"
 #include "FS.h"
 #include "preview.h"
+#include "preview_worker.h"
 #include "jpeg_filter.h"
 #include "exif.h"
 #include "img_converters.h"
@@ -19,7 +20,7 @@
 // Verified pin map (ESP32-S3-CAM, ESP32-S3R8, 8 MB octal PSRAM):
 //   Camera (fixed, do not reuse): D0-D7 = 11,9,8,10,12,18,17,16;
 //     XCLK=15, PCLK=13, VSYNC=6, HREF=7, SCCB SDA=4, SCL=5 (the driver uses
-//     I2C port 1, so Wire on port 0 is free). Neither PWDN nor sensor reset
+//     I2C port 1). Neither PWDN nor sensor reset
 //     is wired (CAM_RST only has a pull-up), so both stay -1.
 //   SD_MMC 1-bit (fixed): CLK=39, CMD=38, DATA0=40; D1-D3 are unconnected.
 //   DO NOT USE: GPIO0 (BOOT strapping -- it is the shutter here),
@@ -27,12 +28,13 @@
 //     HIGH), GPIO4-13/15-18 (camera), GPIO19/20 (USB D-/D+),
 //     GPIO26-37 (in-package flash + octal PSRAM), GPIO38/39/40 (SD),
 //     GPIO43/44 (UART0), GPIO45/46 (strapping; 45 is not on the header).
-//   Free header pins: 1, 14, 47, 48 (left header). GPIO14 is the filter
-//   button; 1, 47 and 48 remain unused.
-//   Wiring (use silkscreen labels on the header):
-//   OLED SDA -> IO41, OLED SCL -> IO42, VCC -> 3V3, GND -> GND.
-//     Both sit on the right-hand header; 41/42 are the JTAG MTDI/MTMS pins,
-//     so external JTAG is unavailable (USB-Serial-JTAG still works).
+//   Header pins: GPIO14 is the filter button. The ST7789 takes the pins the
+//   OLED freed plus 1: 41, 42, 47, 48 and 1. 41/42 are the JTAG MTDI/MTMS
+//   pins, so external JTAG is unavailable (USB-Serial-JTAG still works).
+//   Wiring (2.0" ST7789V SPI module, silkscreen labels on the header):
+//   TFT SCL -> IO42, TFT SDA -> IO41, CS -> IO47, DC -> IO48, RES -> IO1,
+//     VDD -> 3V3, GND -> GND. The 7-pin breakout hardwires the LEDA/LEDK
+//     backlight on its PCB -- there is no BLK pin and nothing to connect.
 //   Button: the onboard BOOT button (GPIO0, 10k pull-up) is the shutter.
 //     GPIO0 is sampled only at reset; pressing it at runtime is just a GPIO
 //     read. Holding it through a reset enters ROM download mode.
@@ -40,8 +42,18 @@
 //     look; long press toggles the preserving white border. GPIO14 is not a
 //     strapping pin, so a held button cannot affect boot.
 //   SD card: FAT32 microSD in the onboard slot.
-#define OLED_SDA 41
-#define OLED_SCL 42
+// SPI pins for the ST7789. Any free GPIO works on the S3 (GPIO matrix), so
+// these are the five pins the removed OLED left behind plus GPIO1.
+#define TFT_SCK 42
+#define TFT_MOSI 41
+#define TFT_CS 47
+#define TFT_DC 48
+#define TFT_RST 1
+// 40 MHz is safe on jumper wires; 80 MHz often works on short direct wiring
+// and roughly halves the per-frame push.
+#ifndef TFT_SPI_FREQ
+#define TFT_SPI_FREQ 40000000L
+#endif
 #define BUTTON_PIN 0
 #ifndef FILTER_BUTTON_PIN
 #define FILTER_BUTTON_PIN 14
@@ -55,9 +67,25 @@
 #ifndef FILTER_TOAST_MS
 #define FILTER_TOAST_MS 2000
 #endif
-#define OLED_ADDR 0x3C
-#define SCREEN_WIDTH 128
-#define SCREEN_HEIGHT 64
+#define SCREEN_WIDTH 320
+#define SCREEN_HEIGHT 240
+
+// Drawn preview size, independent of the camera stream. The stream stays SXGA
+// (stills share it), so a smaller drawn image cuts only the costs we own: the
+// nearest-neighbour scale loop and the SPI push. 80% of the 320x240 panel
+// (256x192 box; SXGA's 5:4 frame draws 240x192 inside it, 4:3 fallback modes
+// fill the box). Draw size is free while the pipeline is decode-bound, so the
+// margin is cosmetic, not a speed knob.
+#ifndef PREVIEW_DRAW_W
+#define PREVIEW_DRAW_W 256
+#endif
+#ifndef PREVIEW_DRAW_H
+#define PREVIEW_DRAW_H 192
+#endif
+#if PREVIEW_DRAW_W < 32 || PREVIEW_DRAW_W > PREVIEW_MAX_W || \
+    PREVIEW_DRAW_H < 32 || PREVIEW_DRAW_H > PREVIEW_MAX_H
+#error "PREVIEW_DRAW_W/H must fit inside the PreviewFrame canvas (320x240)"
+#endif
 
 // Debug logging goes to the native USB-C CDC port (ARDUINO_USB_CDC_ON_BOOT),
 // so it shares a pin with nothing and no longer has to be compiled out.
@@ -65,8 +93,8 @@
 #define DBG(...) do { if (DBG_ENABLED) Serial.printf(__VA_ARGS__); } while (0)
 
 // Auto-exposure target bias: -2 (darker) .. +2 (brighter), 0 = neutral.
-// The 1-bit error-diffused preview is very high contrast, so -1 often keeps
-// highlights from blowing out; the JPEG stills use the same setting.
+// Shared by the preview and the stills (one sensor), so changes affect the
+// saved JPEGs too; lower it if highlights blow out.
 #define AE_LEVEL 0
 
 // Still JPEG quality, esp32-camera scale 0-63 (lower = better and larger).
@@ -78,7 +106,7 @@
 #endif
 
 // Camera orientation. The module is mounted upside down in its housing, so the
-// vertical flip corrects the sensor; CAM_HMIRROR must stay 0 or both the OLED
+// vertical flip corrects the sensor; CAM_HMIRROR must stay 0 or both the TFT
 // preview and the saved JPEGs come out left-right reversed. Set both to 0 for
 // a normally oriented module. Both are applied at the sensor, so preview and
 // stills stay consistent.
@@ -92,7 +120,7 @@
 // Viewfinder recovery. A few dropped frames are normal (mode switches, SD
 // activity, a slow AGC step), so a restart only happens once the camera has
 // produced nothing for CAM_STALL_MS. Failed restarts back off so the unit
-// cannot thrash -- an unthrottled retry loop flickers between two OLED
+// cannot thrash -- an unthrottled retry loop flickers between two TFT
 // messages and hammers the sensor with init cycles.
 #define CAM_STALL_MS 1500
 #define CAM_BACKOFF_MIN_MS 1000
@@ -118,12 +146,19 @@
 #define PCLK_GPIO_NUM 13
 
 // ---------- Globals ----------
-Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+Adafruit_ST7789 display(&SPI, TFT_CS, TFT_DC, TFT_RST);
 
 unsigned long frames = 0;
+unsigned long draws = 0;
 unsigned long lastFpsT = 0;
 bool sdReady = false;
-bool oledReady = false;
+bool tftReady = false;
+// Status screens (showText / showFilterToast) write straight to the panel and
+// the ST7789 has no framebuffer: the preview only redraws its 200x160 box, so
+// status text that reached the black surround would linger. This flag forces
+// one full blank on the next streamed frame. Starts true so boot text cannot
+// survive into the first preview frame.
+bool panelNeedsClear = true;
 bool btnPrev = true;  // pull-up idle HIGH
 
 // Runtime filter selection lives in NVS so the last look/border survives a
@@ -153,49 +188,51 @@ unsigned long lastSdCheck = 0;
 unsigned long lastFrameT = 0;  // time of the last good viewfinder frame
 
 // One horizontally centred line in the default 5x7 font at `size`. The cell
-// advances 6 px per size step, so a 2x line tops out at 10 characters.
+// advances 6 px per size step: a 4x headline tops out at 13 characters on the
+// 320 px panel, a 2x line at 26.
 static void centeredText(const char* s, int y, uint8_t size) {
   display.setTextSize(size);
   display.setCursor((SCREEN_WIDTH - (int)strlen(s) * 6 * size) / 2, y);
   display.print(s);
 }
 
-// Status screen: one 2x headline and up to two 1x details, centred as a block.
-// The 2x font is 16 px tall and advances 12 px, so headlines must stay at 10
-// characters or less; details keep 1x because they carry filenames and
+// Status screen: one 4x headline and up to two 2x details, centred as a block.
+// The 4x font is 28 px tall and advances 24 px, so headlines must stay at 13
+// characters or less; details stay 2x because they carry filenames and
 // counters. The filter toast below uses the same hierarchy.
 void showText(const char* l1, const char* l2 = nullptr, const char* l3 = nullptr) {
-  DBG("[OLED] %s %s %s\n", l1, l2 ? l2 : "", l3 ? l3 : "");
-  if (!oledReady) return;
-  display.clearDisplay();
-  display.setTextColor(SSD1306_WHITE);
+  DBG("[TFT] %s %s %s\n", l1, l2 ? l2 : "", l3 ? l3 : "");
+  if (!tftReady) return;
+  panelNeedsClear = true;
+  display.fillScreen(ST77XX_BLACK);
+  display.setTextColor(ST77XX_WHITE);
 
-  // 16 px headline, then a 6 px gap and 8 px per detail line.
+  // 32 px headline, then a 12 px gap and 16 px per detail line.
   const int lines = 1 + (l2 ? 1 : 0) + (l3 ? 1 : 0);
-  int y = (SCREEN_HEIGHT - (16 + (lines - 1) * 14)) / 2;
-  centeredText(l1, y, 2);
+  int y = (SCREEN_HEIGHT - (32 + (lines - 1) * 28)) / 2;
+  centeredText(l1, y, 4);
   if (l2) {
-    y += 22;
-    centeredText(l2, y, 1);
+    y += 44;
+    centeredText(l2, y, 2);
   }
   if (l3) {
-    y += 14;
-    centeredText(l3, y, 1);
+    y += 28;
+    centeredText(l3, y, 2);
   }
-  display.display();
 }
 
-// Filter toast. The look name is the thing being chosen, so it gets the 2x
-// font (16 px tall) and the border state is a 1x caption underneath. A 2x
-// glyph advances 12 px, so only 10 characters fit per line: split the
-// two-word names at their space (Kodachrome/64, Superia/400, T-Max/400)
-// rather than letting the printer wrap mid-word. Status screens use the same
-// 2x headline + 1x detail hierarchy through showText().
+// Filter toast. The look name is the thing being chosen, so it gets the 4x
+// font (28 px tall, 13 characters per line) and the border state is a 2x
+// caption underneath. Split the two-word names at their space
+// (Kodachrome/64, Superia/400, T-Max/400) rather than letting the printer
+// wrap mid-word. Status screens use the same 4x headline + 2x detail
+// hierarchy through showText().
 static void showFilterToast(const char* name, bool borderOn) {
-  DBG("[OLED] %s Border %s\n", name, borderOn ? "on" : "off");
-  if (!oledReady) return;
-  display.clearDisplay();
-  display.setTextColor(SSD1306_WHITE);
+  DBG("[TFT] %s Border %s\n", name, borderOn ? "on" : "off");
+  if (!tftReady) return;
+  panelNeedsClear = true;
+  display.fillScreen(ST77XX_BLACK);
+  display.setTextColor(ST77XX_WHITE);
 
   char line1[16];
   char line2[16] = "";
@@ -208,16 +245,15 @@ static void showFilterToast(const char* name, bool borderOn) {
   }
 
   const int nameLines = line2[0] ? 2 : 1;
-  const int nameH = nameLines * 16;
-  const int top = (SCREEN_HEIGHT - (nameH + 6 + 8)) / 2;  // name, gap, caption
+  const int nameH = nameLines * 32;
+  const int top = (SCREEN_HEIGHT - (nameH + 12 + 16)) / 2;  // name, gap, caption
 
-  centeredText(line1, top, 2);
-  if (nameLines == 2) centeredText(line2, top + 16, 2);
-  centeredText(borderOn ? "Border ON" : "Border OFF", top + nameH + 6, 1);
+  centeredText(line1, top, 4);
+  if (nameLines == 2) centeredText(line2, top + 32, 4);
+  centeredText(borderOn ? "Border ON" : "Border OFF", top + nameH + 12, 2);
   // Trace the panel edge when the saved JPEG will get the preserving border:
   // one drawRect call previews the state faster than the caption alone.
-  if (borderOn) display.drawRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, SSD1306_WHITE);
-  display.display();
+  if (borderOn) display.drawRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, ST77XX_WHITE);
 }
 
 // Load the persisted look/border once, then save only when the button changes
@@ -323,7 +359,7 @@ static const char* resetReasonStr() {
 
 // Fallback ladder. A large JPEG frame needs two PSRAM buffers and not every
 // module -- or supply -- copes with the biggest one. Each entry is tried in
-// turn and the OLED reports which one stuck, so the usable ceiling is visible
+// turn and the TFT reports which one stuck, so the usable ceiling is visible
 // on-device.
 struct CamMode {
   framesize_t size;
@@ -337,7 +373,7 @@ static const CamMode CAM_MODES[] = {
   { FRAMESIZE_VGA, 1 },
 };
 
-// Label for the OLED, derived from the mode itself so changing CAM_FRAMESIZE
+// Label for the TFT, derived from the mode itself so changing CAM_FRAMESIZE
 // cannot leave a stale name behind.
 static const char* framesizeName(framesize_t s) {
   switch (s) {
@@ -401,7 +437,7 @@ static bool cameraBegin(framesize_t size, int fbCount) {
     s->set_wpc(s, 1);             // white pixel correction
     s->set_lenc(s, 1);            // lens shading correction
 
-    // Orientation, applied at the sensor so the OLED preview and the saved
+    // Orientation, applied at the sensor so the TFT preview and the saved
     // JPEGs agree. A 180 degree rotation needs both flips.
     s->set_vflip(s, CAM_VFLIP);
     s->set_hmirror(s, CAM_HMIRROR);
@@ -431,7 +467,7 @@ static bool cameraStart(const char** chosenName) {
   return false;
 }
 
-// Bisect switch. Set to 0 to skip the viewfinder decode entirely (the OLED
+// Bisect switch. Set to 0 to skip the viewfinder decode entirely (the TFT
 // then shows only status text, no image). If the board stops resetting, the
 // JPEG decoder is implicated; if it still resets, the fault is power or the
 // camera stream itself.
@@ -439,86 +475,49 @@ static bool cameraStart(const char** chosenName) {
 #define PREVIEW_DECODE_ENABLED 1
 #endif
 
-// --- Viewfinder decode -----------------------------------------------------
-// SXGA JPEG -> 1/8 scale (160x128) grayscale, using the library's
-// jpg2rgb565() helper -- the path the official examples use -- instead of a
-// hand-rolled esp_jpg_decode() callback pair.
-#define PREVIEW_DECODE_W 160
-#define PREVIEW_DECODE_H 128
+// SXGA JPEG -> RGB565 viewfinder frames are produced by the persistent core-0
+// decode worker (src/preview_worker.h): the loop copies the frame into PSRAM
+// and returns the camera buffer immediately, so sensor capture and JPEG
+// decode overlap instead of serialising. The RGB565 word layout is noted
+// there; drawRGBBitmap sends it MSB-first, which is what the ST7789 expects.
 
-static uint8_t previewGray[PREVIEW_DECODE_W * PREVIEW_DECODE_H];
-static uint8_t* previewRgb = nullptr;  // RGB565 scratch, 40 KB, allocated once
-static int previewGrayW = 0;
-static int previewGrayH = 0;
-
-static bool decodePreviewGray(const camera_fb_t* fb) {
-  const int w = (int)fb->width / 8;
-  const int h = (int)fb->height / 8;
-  if (w <= 0 || h <= 0) return false;
-  if (w > PREVIEW_DECODE_W || h > PREVIEW_DECODE_H) return false;
-
-  if (!previewRgb) {
-    previewRgb = (uint8_t*)ps_malloc((size_t)PREVIEW_DECODE_W *
-                                     PREVIEW_DECODE_H * sizeof(uint16_t));
-    if (!previewRgb) return false;
-  }
-
-  if (!jpg2rgb565(fb->buf, fb->len, previewRgb, JPG_SCALE_8X)) return false;
-
-  // The decoder's RGB565 word uses R in the high 5 bits, G in the middle 6,
-  // and B in the low 5. Expand to 8-bit channels before computing Rec.709 luma;
-  // averaging the packed bytes mixes channel bits and badly skews brightness.
-  const uint16_t* src = (const uint16_t*)previewRgb;
-  for (int y = 0; y < h; y++) {
-    uint8_t* drow = previewGray + (size_t)y * w;
-    const uint16_t* srow = src + (size_t)y * w;
-    for (int x = 0; x < w; x++) {
-      const uint16_t v = srow[x];
-      const uint8_t r5 = (v >> 11) & 0x1F;
-      const uint8_t g6 = (v >> 5) & 0x3F;
-      const uint8_t b5 = v & 0x1F;
-      const uint8_t r = (uint8_t)((r5 << 3) | (r5 >> 2));
-      const uint8_t g = (uint8_t)((g6 << 2) | (g6 >> 4));
-      const uint8_t b = (uint8_t)((b5 << 3) | (b5 >> 2));
-      drow[x] = (uint8_t)((54u * r + 183u * g + 19u * b) >> 8);
-    }
-  }
-
-  previewGrayW = w;
-  previewGrayH = h;
-  return true;
-}
-
-// Draw one decoded frame on the OLED. Downscaling and letterboxing are shared
+// Draw one decoded frame on the TFT. Downscaling and letterboxing are shared
 // by every mode; the image processing itself is selected at compile time via
 // PREVIEW_MODE (see preview.h).
-void drawPreview(const uint8_t* img, int w, int h) {
-  if (!oledReady) return;
-  static PreviewFrame frame;  // ~8 KB scratch, kept off the stack
-  previewPrepare(frame, img, w, h, SCREEN_WIDTH, SCREEN_HEIGHT);
+void drawPreview(const uint16_t* img, int w, int h) {
+  if (!tftReady) return;
+  static PreviewFrame frame;  // px points at a PSRAM canvas, allocated once
+  if (!frame.px) {
+    frame.px = (uint16_t*)ps_malloc((size_t)PREVIEW_MAX_W * PREVIEW_MAX_H *
+                                    sizeof(uint16_t));
+    if (!frame.px) return;
+  }
+  previewPrepare(frame, img, w, h, PREVIEW_DRAW_W, PREVIEW_DRAW_H);
   if (frame.w <= 0 || frame.h <= 0) return;
-  display.clearDisplay();
+  // previewPrepare centres inside the drawing box; offset the box itself so
+  // it sits centred on the panel.
+  frame.x += (SCREEN_WIDTH - PREVIEW_DRAW_W) / 2;
+  frame.y += (SCREEN_HEIGHT - PREVIEW_DRAW_H) / 2;
   previewDraw(display, frame);
 
   // The saved-border state and active look belong to the JPEG pipeline, but
   // the viewfinder is the only always-on display, so mirror them here. Both
   // are drawn after the renderer, which owns the image and never the panel.
   if (jpegFilterGetBorder()) {
-    display.drawRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, SSD1306_WHITE);
+    display.drawRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, ST77XX_WHITE);
   }
   const FilterLook look = jpegFilterGetLook();
   if (look != FILTER_LOOK_NONE) {
-    // 2x glyph cell is 12x16. The black fill keeps the initial readable over
-    // the dithered image; the 2 px inset leaves the border frame visible.
-    const int x = SCREEN_WIDTH - 14;
-    const int y = 2;
-    display.fillRect(x, y, 12, 16, SSD1306_BLACK);
-    display.setTextColor(SSD1306_WHITE);
-    display.setTextSize(2);
+    // 4x glyph cell is 24x32. The black fill keeps the initial readable over
+    // the image; the 4 px inset leaves the border frame visible.
+    const int x = SCREEN_WIDTH - 28;
+    const int y = 4;
+    display.fillRect(x, y, 24, 32, ST77XX_BLACK);
+    display.setTextColor(ST77XX_WHITE);
+    display.setTextSize(4);
     display.setCursor(x, y);
     display.print(jpegFilterLookName(look)[0]);
   }
-  display.display();
 }
 
 // (drawTemp removed: temp-monitor mode replaced by camera stream)
@@ -585,7 +584,7 @@ bool sdAlive() {
   return sdReady && SD_MMC.exists("/");
 }
 
-// Block until a card is mounted, showing status on the OLED. Used at boot and
+// Block until a card is mounted, showing status on the TFT. Used at boot and
 // again whenever a card is pulled at runtime.
 void waitForSD() {
   showText("SD card", "checking...");
@@ -917,7 +916,18 @@ void streamFrame() {
     esp_camera_fb_return(fb);
     return;
   }
-  // Decode at 1/8 scale and draw -- tens of ms per frame on a 240 MHz core.
+  // A status screen or toast may still be on the panel, and the preview only
+  // covers its 200x160 box. Blank once before the next preview frame; the
+  // flag is set by showText()/showFilterToast() and cleared here.
+  if (tftReady && panelNeedsClear) {
+    display.fillScreen(ST77XX_BLACK);
+    panelNeedsClear = false;
+    // Frames decoded before the blank must not flash onto the clean panel.
+    previewWorkerDiscard();
+  }
+  // Hand the frame to the core-0 decode worker. The copy happens here and the
+  // camera buffer is returned immediately, so the sensor never waits on the
+  // decode (which is as long as the sensor's frame period).
 #if PREVIEW_DECODE_ENABLED
   // Marker: if the panel shows this and then resets, the frame grab worked and
   // the decoder is the culprit.
@@ -926,18 +936,31 @@ void streamFrame() {
     firstFrameShown = true;
     showText("Frame OK", "decoding...");
   }
-  if (decodePreviewGray(fb)) {
-    drawPreview(previewGray, previewGrayW, previewGrayH);
-  }
+  previewWorkerSubmit(fb);
 #endif
   esp_camera_fb_return(fb);
+
+  // Draw the newest finished frame if the worker has one; skip otherwise.
+#if PREVIEW_DECODE_ENABLED
+  int w = 0, h = 0;
+  const uint16_t* px = previewWorkerClaim(&w, &h);
+  if (px) {
+    // Tone is applied on this side so the worker's cycle stays pure decode.
+    previewToneApply((uint16_t*)px, w * h);
+    drawPreview(px, w, h);
+    previewWorkerRelease();
+    draws++;
+  }
+#endif
 
   frames++;
   unsigned long now = millis();
   if (now - lastFpsT >= 5000) {
     float fps = (float)frames * 1000.0f / (float)(now - lastFpsT);
-    DBG("OLED viewfinder: %.1f fps\n", fps);
+    float dfps = (float)draws * 1000.0f / (float)(now - lastFpsT);
+    DBG("TFT viewfinder: %.1f fps (draw %.1f/s)\n", fps, dfps);
     frames = 0;
+    draws = 0;
     lastFpsT = now;
   }
 }
@@ -971,16 +994,27 @@ void setup() {
   delay(200);
 #endif
 
-  // 400 kHz is the SSD1306's rated maximum. The full 1 KB frame push costs
-  // ~92 ms at the 100 kHz default, so this is the cheapest preview win by far.
-  Wire.begin(OLED_SDA, OLED_SCL, 400000);
-
-  if (display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR) ||
-      display.begin(SSD1306_SWITCHCAPVCC, 0x3D)) {
-    oledReady = true;
-  } else {
-    DBG("SSD1306 not found -- continuing without OLED\n");
+  // ST7789 panel. SPI.begin() with explicit pins MUST run before
+  // display.init(): Adafruit's initSPI() calls SPI.begin() with no arguments,
+  // and the core's default FSPI pins on the S3 are GPIO12/11/13 -- camera
+  // data lines. A bus that is already begun keeps its pins, so the explicit
+  // call wins. There is no SPI probe for the panel (write-only, no MISO), so
+  // init cannot fail into a diagnostic path the way the OLED could.
+  SPI.begin(TFT_SCK, -1, TFT_MOSI, TFT_CS);
+  display.init(240, 320);  // native portrait dimensions; rotation below
+  display.setRotation(1);  // landscape: SXGA fits 300x240, XGA/SVGA/VGA 320x240
+  display.setSPISpeed(TFT_SPI_FREQ);
+  display.fillScreen(ST77XX_BLACK);
+  tftReady = true;
+  // Start the persistent decode worker once. It allocates its PSRAM buffers
+  // here; a failure leaves the viewfinder image off but the camera, shutter
+  // and SD path fully usable.
+  if (!previewWorkerStart()) {
+    DBG("Preview worker alloc failed -- no viewfinder image\n");
   }
+  // Clone-variance knobs, only if the shipped module misbehaves (see README):
+  //   display.invertDisplay(true);      // inverted colours on some clones
+  //   renderer-side R/B swap            // R/B swapped (MADCTL BGR glass)
 
   char info[32];
   snprintf(info, sizeof(info), "ESP32-S3 PSRAM %u MB",

@@ -7,7 +7,7 @@ changing firmware.
 
 ## Commands
 
-- Build: `pio run` — expect ~72 % RAM, ~16 % flash. The dual-core second ring
+- Build: `pio run` — expect ~65 % RAM, ~16 % flash. The dual-core second ring
   and sharpen halo account for most of the RAM; a further large jump means
   something got linked that should not have been.
 - Upload: `pio run --target upload --upload-port COM<n>` — native USB-C
@@ -29,7 +29,7 @@ changing firmware.
   Never assign these to a peripheral.
 - The camera has no PWDN or sensor reset GPIO (`CAM_RST` is only pulled up):
   keep both at -1.
-- GPIO41/42 are the OLED I2C pins and the JTAG MTDI/MTMS pins; external JTAG
+- GPIO41/42 are the TFT SPI pins and the JTAG MTDI/MTMS pins; external JTAG
   is unavailable (USB-Serial-JTAG still works).
 - The SD slot wires DAT0 only and has no card-detect switch: keep the 1-bit
   mount and the filesystem liveness probe.
@@ -41,7 +41,7 @@ changing firmware.
 - One camera stream (SXGA JPEG) serves both the viewfinder and the stills. Never
   re-init the sensor to take a photo: AWB/AEC settle is what produced the
   washed-out shots, and it costs ~1.1 s per capture.
-- Keep preview and capture independent: `PREVIEW_MODE` only affects the OLED,
+- Keep preview and capture independent: `PREVIEW_MODE` only affects the TFT,
   the runtime look/border selection only affects the SD file. Neither may
   change the other's output.
 - SD writes stream through `JpegWriteFn`; keep the encoded JPEG out of RAM
@@ -55,13 +55,17 @@ changing firmware.
   data is untouched, but `NONE` output is no longer byte-identical at the file
   level. Keep these fields in sync when a pipeline stage or look is added.
 - No per-frame or per-shot heap allocation. Use `static`/file-scope buffers
-  (`PreviewFrame`, the once-allocated `previewRgb`). The dual-core worker task
-  and its semaphores are allocated once, not per shot.
+  (`PreviewFrame`, the once-allocated preview copy buffer and decoded slots).
+  The dual-core worker task and its semaphores are allocated once, not per
+  shot.
 - Dual-core split: stats, look and sharpen run on both cores when
   `JPEG_FILTER_DUALCORE` is `1` (default). The worker is one persistent core-0
-  task, never one per shot. Sharpen rewrites the canvas in place, so its two
-  bands must read the 2R boundary rows from the halo copy; wider kernels
-  (rad > 3) keep the single-core sharpen. Decode and encode stay single-core.
+  task, never one per shot. The viewfinder JPEG decode is a second persistent
+  core-0 task (`src/preview_worker.h`): the loop copies each frame into PSRAM
+  and draws the previous decoded slot, so sensor capture and decode overlap.
+  Sharpen rewrites the canvas in place, so its two bands must read the 2R
+  boundary rows from the halo copy; wider kernels (rad > 3) keep the
+  single-core sharpen. Decode and encode stay single-core.
 
 ## Conventions
 
@@ -80,10 +84,11 @@ changing firmware.
 ## Extension points
 
 New preview mode: add `src/preview_<name>.h` exposing
-`void <name>Draw(Adafruit_SSD1306&, const PreviewFrame&)`, register its id and
+`void <name>Draw(Adafruit_ST7789&, const PreviewFrame&)`, register its id and
 `#error` guard in `src/preview.h`, dispatch it from `previewDraw()`. A renderer
-only maps `PreviewFrame::px` (already aspect-fit, letterboxed and grayscale) onto
-the panel — it must not clear the display or call `display()`.
+only maps `PreviewFrame::px` (already aspect-fit, letterboxed, RGB565) onto
+the panel — it must not clear the panel (ST7789 is immediate-mode; there is no
+`display()`).
 
 New JPEG look: add a `FilterLook` value, a `FilmLookParams` entry in
 `FILM_LOOKS`, and a name in `jpegFilterLookName()` in `src/jpeg_filter.h`. The
@@ -103,7 +108,7 @@ runnable and firmware-free — it must never edit `src/`.
 - Change a `build_flags` or macro default as a side effect of an unrelated change.
 - Leave a truncated JPEG on the card or burn a filename slot on a failed write.
 - Replace "retry forever with backoff" with a halt: the unit has no console, so
-  OLED messages plus self-healing **are** the recovery mechanism.
+  TFT messages plus self-healing **are** the recovery mechanism.
 - Commit `test-images/`, `.venv/`, `.pio/`, `/out/`, `tools/film_lab/out/`,
   `tools/jpeg_filter_test/out/`, or the generated `.vscode` files.
 
