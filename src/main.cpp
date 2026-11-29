@@ -72,15 +72,15 @@
 
 // Drawn preview size, independent of the camera stream. The stream stays SXGA
 // (stills share it), so a smaller drawn image cuts only the costs we own: the
-// nearest-neighbour scale loop and the SPI push. 90% of the 320x240 panel
-// (288x216 box; SXGA's 5:4 frame draws 270x216 inside it, 4:3 fallback modes
+// nearest-neighbour scale loop and the SPI push. 80% of the 320x240 panel
+// (256x192 box; SXGA's 5:4 frame draws 240x192 inside it, 4:3 fallback modes
 // fill the box). Draw size is free while the pipeline is decode-bound, so the
 // margin is cosmetic, not a speed knob.
 #ifndef PREVIEW_DRAW_W
-#define PREVIEW_DRAW_W 288
+#define PREVIEW_DRAW_W 256
 #endif
 #ifndef PREVIEW_DRAW_H
-#define PREVIEW_DRAW_H 216
+#define PREVIEW_DRAW_H 192
 #endif
 #if PREVIEW_DRAW_W < 32 || PREVIEW_DRAW_W > PREVIEW_MAX_W || \
     PREVIEW_DRAW_H < 32 || PREVIEW_DRAW_H > PREVIEW_MAX_H
