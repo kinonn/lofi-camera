@@ -185,7 +185,7 @@ static bool previewWorkerSubmit(const camera_fb_t* fb) {
 static const uint16_t* previewWorkerClaim(int* w, int* h) {
   if (!previewStarted || previewClaimSlot >= 0) return nullptr;
   int slot = -1;
-  if (xQueueReceive(previewReadyQ, &slot, pdMS_TO_TICKS(25)) != pdTRUE) return nullptr;
+  if (xQueueReceive(previewReadyQ, &slot, pdMS_TO_TICKS(100)) != pdTRUE) return nullptr;
   previewClaimSlot = slot;
   *w = previewSlotW[slot];
   *h = previewSlotH[slot];

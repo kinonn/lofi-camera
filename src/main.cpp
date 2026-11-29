@@ -72,15 +72,15 @@
 
 // Drawn preview size, independent of the camera stream. The stream stays SXGA
 // (stills share it), so a smaller drawn image cuts only the costs we own: the
-// nearest-neighbour scale loop and the SPI push. 2/3 of the full 300x240 fit;
-// the uncovered border stays black from the initial fillScreen (nothing is
-// cleared per frame). Raise back toward 320x240 if fps turns out not to be
-// the binding constraint.
+// nearest-neighbour scale loop and the SPI push. The full-panel box is free
+// while the pipeline is decode-bound (draw ~44 ms against a ~146 ms decode
+// cycle, measured); SXGA's 5:4 frame fills 300x240 of it, 4:3 fallback modes
+// fill the whole 320x240.
 #ifndef PREVIEW_DRAW_W
-#define PREVIEW_DRAW_W 200
+#define PREVIEW_DRAW_W 320
 #endif
 #ifndef PREVIEW_DRAW_H
-#define PREVIEW_DRAW_H 160
+#define PREVIEW_DRAW_H 240
 #endif
 #if PREVIEW_DRAW_W < 32 || PREVIEW_DRAW_W > PREVIEW_MAX_W || \
     PREVIEW_DRAW_H < 32 || PREVIEW_DRAW_H > PREVIEW_MAX_H

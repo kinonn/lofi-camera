@@ -95,13 +95,13 @@ collides.
   automatically — no power cycle.
 - Loop: live preview — the **same SXGA JPEG stream** the stills come from is
   copied into PSRAM and decoded at 1/8 scale (160×128 RGB565, one sample per
-  8×8 block) by a persistent core-0 worker, tone-curved for the panel,
-  aspect-fit and centred in a 200×160 box on the 320×240 landscape ST7789.
-  An active look is marked with its initial (`S`/`K`/`T`/`P`) in the
-  top-right corner, and the preserving border draws a 1 px frame around the
-  panel. Measured with the overlap: loop ~7.3 fps, drawn frames ~6.5 fps; the
-  sensor's SXGA ceiling is 7.4 fps and the decode itself (~146 ms in the
-  worker) is now the limiting stage, not the panel push (~20 ms).
+  8×8 block) by a persistent core-0 worker, tone-curved for the panel, then
+  aspect-fit to the full panel (300×240 for SXGA). An active look is marked
+  with its initial (`S`/`K`/`T`/`P`) in the top-right corner, and the
+  preserving border draws a 1 px frame around the panel. Measured with the
+  overlap: loop ~7.3 fps; drawn frames ~3.5–6.5/s depending on scene detail,
+  because the decode is byte-bound (~2 µs per JPEG byte) and the sensor
+  ceiling is 7.4 fps.
 - Button press (debounced 50 ms): captures **SXGA (1280×1024) JPEG at
   `jpeg_quality = 6`**, saves as `/img_NNNN.jpg` (next free index, never
   overwritten). Expect roughly 100–140 KB per photo — measured at 0.6–0.8 bpp
@@ -145,24 +145,27 @@ full-resolution JPEGs to the SD card is a separate path and never changes.
 The firmware supports one renderer: `PREVIEW_MODE_COLOR`. The viewfinder keeps
 the RGB565 output of `jpg2rgb565()` that the old 1-bit path threw away, scales
 it with the shared aspect-fit letterbox (`previewPrepare()` in
-`src/preview.h`), and pushes one bitmap per frame in a **200×160 box centred on
-the 320×240 panel** (`PREVIEW_DRAW_W/H`, `-D` overridable; the uncovered
-border stays black from the boot fill). `TFT_SPI_FREQ` (default `40000000L`)
-is `-D` overridable too.
+`src/preview.h`), and pushes one bitmap per frame in a **full-panel 320×240
+box** (`PREVIEW_DRAW_W/H`, `-D` overridable) — SXGA's 5:4 frame fills 300×240,
+4:3 fallback modes fill the whole panel. `TFT_SPI_FREQ` (default `40000000L`)
+is `-D` overridable too. Draw size is free while the pipeline is decode-bound;
+it would only start costing fps past ~230 k pixels, far beyond this panel.
 
-**Decode pipeline (why the viewfinder is ~6.5 fps, measured on the S3):**
-decoding SXGA q6 on the loop core costs ~136 ms — as long as the sensor's
-frame period (~135 ms) — so in-thread decoding serialised the two and capped
-the preview at ~4.9 fps. A persistent core-0 worker (`src/preview_worker.h`)
-now decodes while the loop draws: the loop copies each JPEG into one PSRAM
-scratch buffer (~3 ms), returns the camera buffer immediately, and draws the
-newest of three decoded RGB565 slots. Measured: loop ~7.3 fps, drawn frames
-~6.5 fps; the worker's decode is ~146 ms (it shares core 0 with the camera
-driver task), which makes it the limiting stage. The sensor alone tops out at
-7.4 fps, so further decode speedup would only close ~1 fps. `PREVIEW_DECODE_DIV`
-can be set to `4` for visibly more detail at a frame rate measured as
-unusable; the default stays `8`. A 1/4 or 1/8 decode is entropy-bound, so
-vectorising the colour/IDCT stage (PIE/SIMD) buys nothing here.
+**Decode pipeline (measured on the S3):** decoding SXGA q6 on the loop core
+cost ~136 ms for a light scene — as long as the sensor's frame period
+(~135 ms) — so in-thread decoding serialised the two and capped the preview.
+A persistent core-0 worker (`src/preview_worker.h`) now decodes while the
+loop draws: the loop copies each JPEG into one PSRAM scratch buffer (~3 ms),
+returns the camera buffer immediately, and draws the newest of three decoded
+RGB565 slots. The decode is **byte-bound at ~2 µs per JPEG byte**, so the
+drawn rate follows scene detail: ~130 KB frames (a detailed scene) decode in
+~260 ms → ~3.5 draws/s; ~70 KB frames → ~146 ms → ~6.5 draws/s. The loop
+itself runs at ~7.3 fps (sensor ceiling 7.4 fps). **Draw size is free in this
+range:** 200×160 costs ~23 ms and the full-panel box ~45 ms, and both hide
+behind the decode — measured back-to-back, the drawn rate did not change.
+`PREVIEW_DECODE_DIV=4` keeps 2×2 samples per block (visibly more detail) but
+costs ~1 s per decode (a 4×4 IDCT over every block), so 8 is the default. The
+decode is entropy-bound, so vectorising colour/IDCT (PIE/SIMD) buys nothing.
 
 **Preview tone:** `PREVIEW_CONTRAST` (percent, default `130`, `100` = off, max
 `150`) applies an S-curve to the RGB565 data right after decode, per-channel
