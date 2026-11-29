@@ -233,6 +233,43 @@ function toneAdjust(gray, contrast, brightness){
   return out;
 }
 
+// Fixed S-curve strengths: smoothstep is v*v*(3-2*v), blended over the input.
+const SCURVE_PRESETS = {low:0.15, medium:0.35, high:0.65};
+
+function sCurveValue(v, strength){
+  const smooth = v*v*(3-2*v);
+  return v + strength*(smooth-v);
+}
+
+function sCurveGray(gray, strength){
+  const out = new Uint8Array(gray.length);
+  const s = Math.max(0, Math.min(1, strength));
+  for(let i=0;i<gray.length;i++){
+    out[i] = Math.round(clamp255(sCurveValue(gray[i]/255, s)*255));
+  }
+  return out;
+}
+
+function sCurveRGB(rgb, strength){
+  const out = new Uint8Array(rgb.length);
+  const s = Math.max(0, Math.min(1, strength));
+  for(let i=0;i<rgb.length;i+=3){
+    const r=rgb[i], g=rgb[i+1], b=rgb[i+2];
+    const l=(0.2126*r + 0.7152*g + 0.0722*b)/255;
+    if(l <= 1e-6){
+      out[i]=0; out[i+1]=0; out[i+2]=0;
+      continue;
+    }
+    // Curve the luma, then scale RGB by the same gain so hue and
+    // saturation are not shifted by per-channel gamma.
+    const gain = sCurveValue(l, s)/l;
+    out[i]   = Math.round(clamp255(r*gain));
+    out[i+1] = Math.round(clamp255(g*gain));
+    out[i+2] = Math.round(clamp255(b*gain));
+  }
+  return out;
+}
+
 function vibranceRGB(rgb, amount){
   const out = new Uint8Array(rgb.length);
   for(let i=0;i<rgb.length;i+=3){
@@ -244,6 +281,947 @@ function vibranceRGB(rgb, amount){
     out[i]   = Math.round(clamp255(avg+(r-avg)*gain));
     out[i+1] = Math.round(clamp255(avg+(g-avg)*gain));
     out[i+2] = Math.round(clamp255(avg+(b-avg)*gain));
+  }
+  return out;
+}
+
+// ---- HSL hue-family colour quantisation ----
+// Hue families first, tones inside each family second. Neutral pixels are
+// clustered separately so they cannot steal chromatic pixels, and every
+// chromatic pixel is assigned inside its own family. That keeps a palette
+// from turning into several near-identical shades of one hue, which is the
+// failure mode of picking hues by HSL-circle distance alone.
+const QUANT_FAMILY_NAMES = ["red", "orange", "green", "blue", "magenta"];
+const QUANT_FAMILY_HUE = [0, 50, 125, 210, 295];
+const QUANT_NEUTRAL_SAT = 0.12;
+const QUANT_NEUTRAL_LIGHT = 0.10;
+const QUANT_MIN_FAMILY_SHARE = 0.01;
+const QUANT_TONE_SEPARATION = 0.06;
+const QUANT_SAMPLE_LIMIT = 200000;
+
+function quantizeFamily(h, s, l){
+  if(s < QUANT_NEUTRAL_SAT || l < QUANT_NEUTRAL_LIGHT) return -1;
+  if(h >= 340 || h < 20) return 0;
+  if(h < 80) return 1;
+  if(h < 170) return 2;
+  if(h < 250) return 3;
+  return 4;
+}
+
+// Writes [hue, saturation, lightness, chroma] so the per-pixel loop does not
+// allocate an array for every sample.
+function rgbToHslParts(r, g, b, out){
+  const rn = r/255, gn = g/255, bn = b/255;
+  const mx = Math.max(rn,gn,bn), mn = Math.min(rn,gn,bn);
+  const l = (mx+mn)/2, d = mx-mn;
+  let h = 0, s = 0;
+  if(d > 0){
+    s = d / (l > 0.5 ? 2-mx-mn : mx+mn);
+    if(mx === rn) h = (gn-bn)/d + (gn < bn ? 6 : 0);
+    else if(mx === gn) h = (bn-rn)/d + 2;
+    else h = (rn-gn)/d + 4;
+    h *= 60;
+  }
+  out[0] = h; out[1] = Math.min(1,s); out[2] = l; out[3] = d;
+}
+
+function hslToRgb(h, s, l){
+  const c = (1 - Math.abs(2*l - 1)) * s;
+  const hp = (((h % 360) + 360) % 360) / 60;
+  const x = c * (1 - Math.abs(hp % 2 - 1));
+  let r = 0, g = 0, b = 0;
+  if(hp < 1){ r = c; g = x; }
+  else if(hp < 2){ r = x; g = c; }
+  else if(hp < 3){ g = c; b = x; }
+  else if(hp < 4){ g = x; b = c; }
+  else if(hp < 5){ r = x; b = c; }
+  else { r = c; b = x; }
+  const m = l - c/2;
+  return [Math.round((r+m)*255), Math.round((g+m)*255), Math.round((b+m)*255)];
+}
+
+// 1D lightness clustering inside one hue family. Farthest-point seeding with
+// a minimum separation keeps the sky's huge lightness peak from consuming
+// three palette slots; each extra centre must be a distinct tone.
+function quantizeToneClusters(indices, values, weights, k, minSep){
+  const BINS = 64;
+  const hist = new Float64Array(BINS);
+  for(const i of indices){
+    const b = Math.min(BINS-1, Math.max(0, Math.floor(values[i]*BINS)));
+    hist[b] += weights ? weights[i] : 1;
+  }
+  let used = 0;
+  for(let b=0;b<BINS;b++) if(hist[b] > 0) used++;
+  if(!used) return {centers:[0.5], labels:new Uint8Array(indices.length)};
+  const at = b => (b+0.5)/BINS;
+  let first = 0;
+  for(let b=1;b<BINS;b++) if(hist[b] > hist[first]) first = b;
+  const centers = [at(first)];
+  while(centers.length < k){
+    let best = -1, bestScore = -1;
+    for(let b=0;b<BINS;b++){
+      if(hist[b] <= 0) continue;
+      let dmin = 1;
+      for(const c of centers) dmin = Math.min(dmin, Math.abs(at(b)-c));
+      if(dmin < minSep) continue;
+      const score = Math.pow(hist[b], 0.35) * dmin;
+      if(score > bestScore){ bestScore = score; best = b; }
+    }
+    if(best < 0) break;
+    centers.push(at(best));
+  }
+  for(let it=0;it<10;it++){
+    const accW = new Float64Array(centers.length);
+    const accV = new Float64Array(centers.length);
+    for(let b=0;b<BINS;b++){
+      if(hist[b] <= 0) continue;
+      let bi = 0, bd = Infinity;
+      for(let c=0;c<centers.length;c++){
+        const d = Math.abs(at(b)-centers[c]);
+        if(d < bd){ bd = d; bi = c; }
+      }
+      accW[bi] += hist[b]; accV[bi] += hist[b]*at(b);
+    }
+    let moved = false;
+    for(let c=0;c<centers.length;c++){
+      if(accW[c] <= 0) continue;
+      const next = accV[c]/accW[c];
+      if(Math.abs(next-centers[c]) > 1e-6) moved = true;
+      centers[c] = next;
+    }
+    if(!moved) break;
+  }
+  centers.sort((a,b)=>a-b);
+  const kept = [centers[0]];
+  for(let i=1;i<centers.length;i++){
+    if(centers[i]-kept[kept.length-1] >= minSep*0.75) kept.push(centers[i]);
+  }
+  const labels = new Uint8Array(indices.length);
+  for(let j=0;j<indices.length;j++){
+    let bi = 0, bd = Infinity;
+    for(let c=0;c<kept.length;c++){
+      const d = Math.abs(values[indices[j]]-kept[c]);
+      if(d < bd){ bd = d; bi = c; }
+    }
+    labels[j] = bi;
+  }
+  return {centers:kept, labels};
+}
+
+function quantizePaletteEntry(indices, labels, cluster, sh, ss, sl, sc, satGain){
+  let wsum = 0, sin = 0, cos = 0, lsum = 0, ssum = 0, count = 0;
+  for(let j=0;j<indices.length;j++){
+    if(labels[j] !== cluster) continue;
+    const idx = indices[j];
+    const c = Math.max(sc[idx], 1e-5);
+    const rad = sh[idx]*Math.PI/180;
+    wsum += c; sin += Math.sin(rad)*c; cos += Math.cos(rad)*c;
+    lsum += sl[idx]*c; ssum += ss[idx]; count++;
+  }
+  if(!wsum || !count) return null;
+  let hue = Math.atan2(sin,cos)*180/Math.PI;
+  if(hue < 0) hue += 360;
+  // A high percentile over-saturates hazy/JPEG-noisy clusters into neon;
+  // the mean with a small gain keeps the reference's vivid-but-pastel look.
+  const sat = Math.min(0.85, (ssum/count)*satGain);
+  const light = Math.min(1, Math.max(0, lsum/wsum));
+  const colour = hslToRgb(hue, sat, light);
+  return {r:colour[0], g:colour[1], b:colour[2], light};
+}
+
+function quantizeNeutralEntry(indices, labels, cluster, sl){
+  let sum = 0, count = 0;
+  for(let j=0;j<indices.length;j++){
+    if(labels[j] !== cluster) continue;
+    sum += sl[indices[j]]; count++;
+  }
+  if(!count) return null;
+  const light = Math.min(1, Math.max(0, sum/count));
+  const colour = hslToRgb(0, 0.02, light);
+  return {r:colour[0], g:colour[1], b:colour[2], light};
+}
+
+// Per-channel median pre-pass. A median removes JPEG chroma noise and fine
+// texture without the edge softening of a Gaussian, so the hue classifier
+// sees fewer one-off colours in the first place.
+function medianFilterPlane(gray, w, h, radius){
+  const r = Math.max(1, Math.min(2, Math.floor(radius)));
+  const side = 2*r+1, win = side*side, mid = win>>1;
+  const scratch = new Uint8Array(win);
+  const out = new Uint8Array(w*h);
+  for(let y=0;y<h;y++){
+    for(let x=0;x<w;x++){
+      let n = 0;
+      for(let dy=-r;dy<=r;dy++){
+        const row = Math.min(h-1, Math.max(0, y+dy))*w;
+        for(let dx=-r;dx<=r;dx++){
+          scratch[n++] = gray[row + Math.min(w-1, Math.max(0, x+dx))];
+        }
+      }
+      for(let i=1;i<win;i++){
+        const v = scratch[i];
+        let j = i-1;
+        while(j >= 0 && scratch[j] > v){ scratch[j+1] = scratch[j]; j--; }
+        scratch[j+1] = v;
+      }
+      out[y*w+x] = scratch[mid];
+    }
+  }
+  return out;
+}
+
+function medianFilterRGB(rgb, w, h, radius){
+  return mapRGBPlanes(rgb, w, h, plane=>medianFilterPlane(plane, w, h, radius));
+}
+
+// Remove palette regions below minArea pixels. Components are labelled on
+// palette indices, then each tiny component takes the dominant surrounding
+// palette colour. Preferring neighbours that are already large (or already
+// resolved) stops two tiny islands from simply recolouring each other.
+function removeSmallRegions(idx, w, h, paletteLength, minArea){
+  const n = idx.length;
+  const labels = new Int32Array(n).fill(-1);
+  const sizes = [];
+  const stack = new Int32Array(n);
+
+  for(let p=0;p<n;p++){
+    if(labels[p] !== -1) continue;
+    const colour = idx[p];
+    const id = sizes.length;
+    let top = 0;
+    stack[top++] = p;
+    labels[p] = id;
+    let size = 0;
+    while(top > 0){
+      const q = stack[--top];
+      size++;
+      const x = q % w, y = (q / w) | 0;
+      if(x > 0){
+        const r = q-1;
+        if(labels[r] === -1 && idx[r] === colour){ labels[r] = id; stack[top++] = r; }
+      }
+      if(x+1 < w){
+        const r = q+1;
+        if(labels[r] === -1 && idx[r] === colour){ labels[r] = id; stack[top++] = r; }
+      }
+      if(y > 0){
+        const r = q-w;
+        if(labels[r] === -1 && idx[r] === colour){ labels[r] = id; stack[top++] = r; }
+      }
+      if(y+1 < h){
+        const r = q+w;
+        if(labels[r] === -1 && idx[r] === colour){ labels[r] = id; stack[top++] = r; }
+      }
+    }
+    sizes.push(size);
+  }
+
+  for(let p=0;p<n;p++){
+    const id = labels[p];
+    if(id < 0 || sizes[id] >= minArea) continue;
+    const pixels = [];
+    const any = new Uint32Array(paletteLength);
+    const large = new Uint32Array(paletteLength);
+    const mark = -2 - id;
+    const work = [p];
+    labels[p] = mark;
+    while(work.length){
+      const q = work.pop();
+      pixels.push(q);
+      const x = q % w, y = (q / w) | 0;
+      for(let dy=-1;dy<=1;dy++){
+        const yy = y+dy;
+        if(yy < 0 || yy >= h) continue;
+        for(let dx=-1;dx<=1;dx++){
+          if(dx === 0 && dy === 0) continue;
+          const xx = x+dx;
+          if(xx < 0 || xx >= w) continue;
+          const r = yy*w + xx;
+          const nl = labels[r];
+          if(nl === mark) continue;
+          if(nl === id){ labels[r] = mark; work.push(r); continue; }
+          const c = idx[r];
+          any[c]++;
+          if(nl < 0 || sizes[nl] >= minArea) large[c]++;
+        }
+      }
+    }
+    let best = -1, bestCount = 0;
+    for(let c=0;c<paletteLength;c++){
+      if(large[c] > bestCount){ bestCount = large[c]; best = c; }
+    }
+    if(best < 0){
+      for(let c=0;c<paletteLength;c++){
+        if(any[c] > bestCount){ bestCount = any[c]; best = c; }
+      }
+    }
+    if(best >= 0){
+      for(const q of pixels) idx[q] = best;
+    }
+  }
+}
+
+function quantizeColors(rgb, w, h, colorCount, saturation, denoiseRadius, minRegion){
+  const n = w*h;
+  const wanted = Math.max(2, Math.min(64, Math.floor(Number(colorCount) || 10)));
+  const gainRaw = Number(saturation);
+  const satGain = Number.isFinite(gainRaw) ? Math.max(0, Math.min(4, gainRaw)) : 1.3;
+  if(!n) return new Uint8Array(rgb.length);
+  const denoise = Math.max(0, Math.min(2, Math.floor(Number(denoiseRadius) || 0)));
+  if(denoise > 0) rgb = medianFilterRGB(rgb, w, h, denoise);
+  const minArea = Math.max(0, Math.min(1000000, Math.floor(Number(minRegion) || 0)));
+
+  // Palette extraction runs on a bounded sample; assignment still visits
+  // every pixel, so a 12 MP capture does not build a 12 MP palette table.
+  const stride = Math.max(1, Math.floor(n/QUANT_SAMPLE_LIMIT));
+  const sampleCap = Math.ceil(n/stride);
+  const sh = new Float32Array(sampleCap);
+  const ss = new Float32Array(sampleCap);
+  const sl = new Float32Array(sampleCap);
+  const sc = new Float32Array(sampleCap);
+  const sf = new Int8Array(sampleCap);
+  const parts = new Float64Array(4);
+  let samples = 0;
+  for(let p=0;p<n;p+=stride){
+    const i = p*3;
+    rgbToHslParts(rgb[i],rgb[i+1],rgb[i+2],parts);
+    sh[samples] = parts[0]; ss[samples] = parts[1];
+    sl[samples] = parts[2]; sc[samples] = parts[3];
+    sf[samples] = quantizeFamily(parts[0], parts[1], parts[2]);
+    samples++;
+  }
+
+  const familyWeight = new Float64Array(QUANT_FAMILY_NAMES.length);
+  const familyCount = new Int32Array(QUANT_FAMILY_NAMES.length);
+  let neutralCount = 0;
+  for(let j=0;j<samples;j++){
+    const f = sf[j];
+    if(f < 0){ neutralCount++; continue; }
+    familyWeight[f] += sc[j];
+    familyCount[f]++;
+  }
+  let totalWeight = 0;
+  for(let f=0;f<familyWeight.length;f++) totalWeight += familyWeight[f];
+
+  const significant = [];
+  for(let f=0;f<familyWeight.length;f++){
+    if(familyCount[f] > 0 && familyWeight[f] >= totalWeight*QUANT_MIN_FAMILY_SHARE) significant.push(f);
+  }
+  if(!significant.length && totalWeight > 0){
+    let best = 0;
+    for(let f=1;f<familyWeight.length;f++) if(familyWeight[f] > familyWeight[best]) best = f;
+    significant.push(best);
+  }
+  significant.sort((a,b)=>familyWeight[b]-familyWeight[a]);
+
+  const neutralShare = samples ? neutralCount/samples : 0;
+  const neutralCap = Math.max(1, Math.min(3, Math.floor(wanted/4)));
+  let neutralSlots = Math.min(neutralCap, Math.round(wanted*neutralShare));
+  neutralSlots = Math.max(0, Math.min(neutralSlots, wanted-1));
+  if(neutralShare > 0.05 && neutralSlots === 0 && wanted > 1) neutralSlots = 1;
+  let chromSlots = wanted - neutralSlots;
+  if(significant.length > chromSlots) significant.length = chromSlots;
+  if(!significant.length){ neutralSlots = wanted; chromSlots = 0; }
+
+  const alloc = {};
+  for(const f of significant) alloc[f] = 1;
+  let extra = chromSlots - significant.length;
+  if(extra > 0){
+    let totalBase = 0;
+    const base = {};
+    for(const f of significant){ base[f] = Math.sqrt(Math.max(familyWeight[f], 1e-9)); totalBase += base[f]; }
+    let used = 0;
+    const shares = {};
+    for(const f of significant){
+      shares[f] = extra*base[f]/totalBase;
+      const floor = Math.floor(shares[f]);
+      alloc[f] += floor;
+      used += floor;
+    }
+    let left = extra - used;
+    const order = significant.slice().sort((a,b)=>
+      (shares[b]-Math.floor(shares[b])) - (shares[a]-Math.floor(shares[a])));
+    for(let j=0;j<left;j++) alloc[order[j%order.length]]++;
+  }
+
+  const palette = [];
+  const neutralIndices = [];
+  for(let j=0;j<samples;j++) if(sf[j] < 0) neutralIndices.push(j);
+  if(neutralSlots > 0 && neutralIndices.length){
+    const clusters = quantizeToneClusters(neutralIndices, sl, null, neutralSlots, QUANT_TONE_SEPARATION);
+    for(let c=0;c<clusters.centers.length;c++){
+      const entry = quantizeNeutralEntry(neutralIndices, clusters.labels, c, sl);
+      if(entry){ entry.family = -1; entry.index = palette.length; palette.push(entry); }
+    }
+  }
+
+  const familyIndices = Array.from({length:QUANT_FAMILY_NAMES.length},()=>[]);
+  for(let j=0;j<samples;j++) if(sf[j] >= 0) familyIndices[sf[j]].push(j);
+  for(const f of significant){
+    const indices = familyIndices[f];
+    if(!indices.length) continue;
+    const clusters = quantizeToneClusters(indices, sl, sc, alloc[f], QUANT_TONE_SEPARATION);
+    for(let c=0;c<clusters.centers.length;c++){
+      const entry = quantizePaletteEntry(indices, clusters.labels, c, sh, ss, sl, sc, satGain);
+      if(entry){ entry.family = f; entry.index = palette.length; palette.push(entry); }
+    }
+  }
+  if(!palette.length){
+    const mid = hslToRgb(0, 0, 0.5);
+    palette.push({r:mid[0], g:mid[1], b:mid[2], light:0.5, family:-1, index:0});
+  }
+
+  const neutralEntries = palette.filter(e=>e.family < 0).sort((a,b)=>a.light-b.light);
+  const familyEntries = Array.from({length:QUANT_FAMILY_NAMES.length},()=>[]);
+  for(const e of palette) if(e.family >= 0) familyEntries[e.family].push(e);
+  for(const list of familyEntries) list.sort((a,b)=>a.light-b.light);
+
+  // Families that did not earn a slot fall back to the nearest hue family.
+  const fallback = new Int8Array(QUANT_FAMILY_NAMES.length).fill(-1);
+  for(let f=0;f<QUANT_FAMILY_NAMES.length;f++){
+    if(significant.includes(f)){ fallback[f] = f; continue; }
+    if(!significant.length) continue;
+    let best = significant[0], bestD = 360;
+    for(const s of significant){
+      let d = Math.abs(QUANT_FAMILY_HUE[f] - QUANT_FAMILY_HUE[s]);
+      if(d > 180) d = 360-d;
+      if(d < bestD){ bestD = d; best = s; }
+    }
+    fallback[f] = best;
+  }
+
+  const idx = new Uint8Array(n);
+  for(let p=0;p<n;p++){
+    const i = p*3;
+    rgbToHslParts(rgb[i],rgb[i+1],rgb[i+2],parts);
+    const s = parts[1], l = parts[2];
+    let entries;
+    if(s < QUANT_NEUTRAL_SAT || l < QUANT_NEUTRAL_LIGHT){
+      entries = neutralEntries;
+    }else{
+      const f = quantizeFamily(parts[0], s, l);
+      const target = f >= 0 ? fallback[f] : -1;
+      entries = target >= 0 ? familyEntries[target] : neutralEntries;
+    }
+    if(!entries.length) entries = palette;
+    let best = 0, bestD = Infinity;
+    for(let c=0;c<entries.length;c++){
+      const d = Math.abs(l-entries[c].light);
+      if(d < bestD){ bestD = d; best = c; }
+    }
+    idx[p] = entries[best].index;
+  }
+
+  if(minArea > 1) removeSmallRegions(idx, w, h, palette.length, minArea);
+
+  // 3x3 majority on palette indices: removes JPEG speckle without placing a
+  // colour outside the palette, and leaves edges at the palette boundaries.
+  const out = new Uint8Array(rgb.length);
+  const counts = new Uint8Array(palette.length);
+  const stamp = new Int32Array(palette.length);
+  const seen = new Int32Array(9);
+  let tick = 0;
+  for(let y=0;y<h;y++){
+    for(let x=0;x<w;x++){
+      tick++;
+      const centre = idx[y*w+x];
+      let seenN = 0;
+      for(let dy=-1;dy<=1;dy++){
+        const yy = Math.min(h-1, Math.max(0, y+dy));
+        for(let dx=-1;dx<=1;dx++){
+          const xx = Math.min(w-1, Math.max(0, x+dx));
+          const v = idx[yy*w+xx];
+          if(stamp[v] !== tick){ stamp[v] = tick; counts[v] = 1; seen[seenN++] = v; }
+          else counts[v]++;
+        }
+      }
+      let best = centre, bestCount = counts[centre];
+      for(let j=0;j<seenN;j++){
+        const v = seen[j];
+        if(v === centre) continue;
+        if(counts[v] > bestCount){ bestCount = counts[v]; best = v; }
+      }
+      const e = palette[best];
+      const o = (y*w+x)*3;
+      out[o] = e.r; out[o+1] = e.g; out[o+2] = e.b;
+    }
+  }
+  return out;
+}
+
+function smoothTraceIndices(idx, w, h, paletteLen, passes){
+  let current = idx;
+  for(let pass=0;pass<passes;pass++){
+    const next = new Uint8Array(current.length);
+    const counts = new Uint8Array(paletteLen);
+    const stamp = new Int32Array(paletteLen);
+    const seen = new Int32Array(9);
+    let tick = 0;
+    for(let y=0;y<h;y++){
+      for(let x=0;x<w;x++){
+        tick++;
+        const centre = current[y*w+x];
+        let seenN = 0;
+        for(let dy=-1;dy<=1;dy++){
+          const yy = Math.min(h-1, Math.max(0, y+dy));
+          for(let dx=-1;dx<=1;dx++){
+            const xx = Math.min(w-1, Math.max(0, x+dx));
+            const v = current[yy*w+xx];
+            if(stamp[v] !== tick){ stamp[v] = tick; counts[v] = 1; seen[seenN++] = v; }
+            else counts[v]++;
+          }
+        }
+        let best = centre, bestCount = counts[centre];
+        for(let j=0;j<seenN;j++){
+          const v = seen[j];
+          if(v === centre) continue;
+          if(counts[v] > bestCount){ bestCount = counts[v]; best = v; }
+        }
+        next[y*w+x] = best;
+      }
+    }
+    current = next;
+  }
+  return current;
+}
+
+function traceRGB(rgb, W, H, p){
+  const colors = Math.max(2, Math.min(32, Math.floor(Number(p.colors) || 12)));
+  const scalePct = Math.max(5, Math.min(100, Number(p.scale) || 34));
+  const minRegion = Math.max(0, Math.min(100000, Math.floor(Number(p.minRegion) || 0)));
+  const smooth = Math.max(0, Math.min(4, Math.floor(Number(p.smooth) || 0)));
+  const contrast = Math.max(0, Math.min(1, Number(p.contrast) || 0));
+  const vibrance = Math.max(0, Math.min(1.5, Number(p.vibrance) || 0));
+  const satRaw = Number(p.saturation);
+  const saturation = Number.isFinite(satRaw) ? Math.max(0, Math.min(2.5, satRaw)) : 1.3;
+
+  const longest = Math.max(W, H);
+  let target = Math.round(longest * scalePct / 100);
+  target = Math.max(256, Math.min(4096, target));
+  const workSize = Math.min(longest, target);
+  const scale = workSize/Math.max(longest, 1);
+  const ww = Math.max(1, Math.round(W*scale));
+  const wh = Math.max(1, Math.round(H*scale));
+  let work = (ww === W && wh === H) ? Uint8Array.from(rgb) : areaResizeRGB(rgb, W, H, ww, wh);
+  if(vibrance > 0) work = vibranceRGB(work, vibrance);
+  if(contrast > 0) work = sCurveRGB(work, contrast);
+
+  // The hue-family quantizer already does the 5x5 median and min-region
+  // cleanup; trace then adds extra edge smoothing and flattens the result.
+  const quant = quantizeColors(work, ww, wh, colors, saturation, 2, minRegion);
+  const palette = [];
+  const lookup = new Map();
+  const idx = new Uint8Array(ww*wh);
+  for(let i=0;i<ww*wh;i++){
+    const r = quant[i*3], g = quant[i*3+1], b = quant[i*3+2];
+    const key = (r<<16) | (g<<8) | b;
+    let j = lookup.get(key);
+    if(j === undefined){
+      j = palette.length;
+      lookup.set(key, j);
+      palette.push([r,g,b]);
+    }
+    idx[i] = j;
+  }
+  if(!palette.length) return Uint8Array.from(rgb);
+
+  const cleaned = smoothTraceIndices(idx, ww, wh, palette.length, smooth);
+  const out = new Uint8Array(W*H*3);
+  if(ww === W && wh === H){
+    for(let i=0;i<W*H;i++){
+      const c = palette[cleaned[i]];
+      out[i*3] = c[0]; out[i*3+1] = c[1]; out[i*3+2] = c[2];
+    }
+  }else{
+    // Nearest-neighbour upscale keeps every output pixel an exact palette
+    // colour, which is what gives the flat rendered trace its sharp regions.
+    for(let y=0;y<H;y++){
+      const sy = Math.min(wh-1, Math.floor(y*wh/H));
+      for(let x=0;x<W;x++){
+        const sx = Math.min(ww-1, Math.floor(x*ww/W));
+        const c = palette[cleaned[sy*ww+sx]];
+        const o = (y*W+x)*3;
+        out[o] = c[0]; out[o+1] = c[1]; out[o+2] = c[2];
+      }
+    }
+  }
+  return out;
+}
+
+function mixRGB(a, b, t){
+  return [
+    Math.round(a[0] + (b[0]-a[0])*t),
+    Math.round(a[1] + (b[1]-a[1])*t),
+    Math.round(a[2] + (b[2]-a[2])*t),
+  ];
+}
+
+const GHIBLI_SECTOR_CENTRES = [0, 35, 65, 115, 170, 210, 255, 310];
+function ghibliSector(h){
+  if(h >= 340 || h < 20) return 0;
+  if(h < 50) return 1;
+  if(h < 80) return 2;
+  if(h < 150) return 3;
+  if(h < 190) return 4;
+  if(h < 230) return 5;
+  if(h < 280) return 6;
+  return 7;
+}
+
+// Two lightness modes from a chroma-weighted histogram. The styles need a
+// pair even when a family is fairly flat, so a minimum separation is forced
+// and the shadow is pushed down by the shadow-strength control.
+function ghibliModes(hist, shadow){
+  let c0 = 0.235, c1 = 0.765;
+  for(let it=0;it<10;it++){
+    let a0=0,w0=0,a1=0,w1=0;
+    for(let b=0;b<64;b++){
+      const w = hist[b];
+      if(!w) continue;
+      const x = (b+0.5)/64;
+      if(Math.abs(x-c0) <= Math.abs(x-c1)){ a0 += w*x; w0 += w; }
+      else { a1 += w*x; w1 += w; }
+    }
+    if(w0 > 0) c0 = a0/w0;
+    if(w1 > 0) c1 = a1/w1;
+  }
+  let lo = Math.min(c0,c1), hi = Math.max(c0,c1);
+  const sep = 0.10 + 0.12*shadow;
+  if(hi-lo < sep){
+    const mid = (lo+hi)/2;
+    lo = Math.max(0, mid - sep/2);
+    hi = Math.min(1, mid + sep/2);
+    if(hi-lo < sep){
+      if(lo <= 0) hi = Math.min(1, sep);
+      else if(hi >= 1) lo = Math.max(0, 1-sep);
+    }
+  }
+  lo = Math.max(0, lo - 0.06*shadow);
+  hi = Math.min(1, hi + 0.02*shadow);
+  return {lo, hi};
+}
+
+// Dynamic hue centres: weighted farthest-point seeding + circular 1D k-means
+// on a 72-bin chroma histogram. Near-duplicate centres are merged so one
+// hue does not consume two families.
+function ghibliCentersFromHist(hist, maxCenters){
+  const used = [];
+  for(let b=0;b<hist.length;b++) if(hist[b] > 0) used.push(b);
+  if(!used.length || maxCenters <= 0) return [];
+  const k = Math.min(maxCenters, used.length);
+  const centers = [];
+  let first = used[0];
+  for(const b of used) if(hist[b] > hist[first]) first = b;
+  centers.push((first+0.5)*5);
+  while(centers.length < k){
+    let best = -1, bestScore = -1;
+    for(const b of used){
+      const h = (b+0.5)*5;
+      let dmin = 180;
+      for(const c of centers){
+        let d = Math.abs(h-c);
+        if(d > 180) d = 360-d;
+        if(d < dmin) dmin = d;
+      }
+      const score = Math.pow(hist[b], 0.35)*dmin;
+      if(score > bestScore){ bestScore = score; best = b; }
+    }
+    if(best < 0) break;
+    centers.push((best+0.5)*5);
+  }
+  for(let it=0;it<12;it++){
+    const sin = new Float64Array(centers.length);
+    const cos = new Float64Array(centers.length);
+    const wsum = new Float64Array(centers.length);
+    for(const b of used){
+      const h = (b+0.5)*5, w = hist[b];
+      let bi = 0, bd = Infinity;
+      for(let c=0;c<centers.length;c++){
+        let d = Math.abs(h-centers[c]);
+        if(d > 180) d = 360-d;
+        if(d < bd){ bd = d; bi = c; }
+      }
+      sin[bi] += w*Math.sin(h*Math.PI/180);
+      cos[bi] += w*Math.cos(h*Math.PI/180);
+      wsum[bi] += w;
+    }
+    let moved = false;
+    for(let c=0;c<centers.length;c++){
+      if(wsum[c] <= 0) continue;
+      let next = Math.atan2(sin[c], cos[c])*180/Math.PI;
+      if(next < 0) next += 360;
+      if(Math.abs(next-centers[c]) > 1e-6) moved = true;
+      centers[c] = next;
+    }
+    if(!moved) break;
+  }
+  const mergeAngles = (a,b) => {
+    const ar = a*Math.PI/180, br = b*Math.PI/180;
+    let m = Math.atan2(Math.sin(ar)+Math.sin(br), Math.cos(ar)+Math.cos(br))*180/Math.PI;
+    if(m < 0) m += 360;
+    return m;
+  };
+  centers.sort((a,b)=>a-b);
+  const merged = [];
+  for(const c of centers){
+    if(!merged.length){ merged.push(c); continue; }
+    const prev = merged[merged.length-1];
+    let d = Math.abs(c-prev);
+    if(d > 180) d = 360-d;
+    if(d < 8) merged[merged.length-1] = mergeAngles(prev, c);
+    else merged.push(c);
+  }
+  if(merged.length > 1){
+    let d = Math.abs(merged[0]-merged[merged.length-1]);
+    if(d > 180) d = 360-d;
+    if(d < 8){
+      const m = mergeAngles(merged[0], merged[merged.length-1]);
+      merged[merged.length-1] = m;
+      merged.shift();
+    }
+  }
+  return merged;
+}
+
+function ghibliRGB(rgb, W, H, p){
+  const pairs = Math.max(2, Math.min(8, Math.floor(Number(p.pairs) || 5)));
+  const scalePct = Math.max(5, Math.min(100, Number(p.scale) || 34));
+  const minRegion = Math.max(0, Math.min(100000, Math.floor(Number(p.minRegion) || 0)));
+  const smooth = Math.max(0, Math.min(4, Math.floor(Number(p.smooth) || 0)));
+  const contrast = Math.max(0, Math.min(1, Number(p.contrast) || 0));
+  const vibrance = Math.max(0, Math.min(1.5, Number(p.vibrance) || 0));
+  const satRaw = Number(p.saturation);
+  const saturation = Number.isFinite(satRaw) ? Math.max(0, Math.min(2.5, satRaw)) : 1.2;
+  const shadow = Math.max(0, Math.min(1, Number(p.shadow) || 0));
+  const tint = Math.max(0, Math.min(1, Number(p.tint) || 0));
+  const outline = Boolean(p.outline);
+  const outlineWidth = Math.max(1, Math.min(4, Math.floor(Number(p.outlineWidth) || 1)));
+
+  const longest = Math.max(W, H);
+  let target = Math.round(longest*scalePct/100);
+  target = Math.max(256, Math.min(4096, target));
+  const workSize = Math.min(longest, target);
+  const scale = workSize/Math.max(longest, 1);
+  const ww = Math.max(1, Math.round(W*scale));
+  const wh = Math.max(1, Math.round(H*scale));
+  let work = (ww === W && wh === H) ? Uint8Array.from(rgb) : areaResizeRGB(rgb, W, H, ww, wh);
+  if(vibrance > 0) work = vibranceRGB(work, vibrance);
+  if(contrast > 0) work = sCurveRGB(work, contrast);
+  work = medianFilterRGB(work, ww, wh, 2);
+
+  const n = ww*wh;
+  const hArr = new Float32Array(n), sArr = new Float32Array(n);
+  const lArr = new Float32Array(n), cArr = new Float32Array(n);
+  const parts = new Float64Array(4);
+  for(let i=0;i<n;i++){
+    rgbToHslParts(work[i*3], work[i*3+1], work[i*3+2], parts);
+    hArr[i]=parts[0]; sArr[i]=parts[1]; lArr[i]=parts[2]; cArr[i]=parts[3];
+  }
+
+  const layout = p.sectors === "dynamic" ? "dynamic" : "fixed";
+  const neutralHist = new Float64Array(64);
+  const hueHist = new Float64Array(72);
+  const sectorHist = Array.from({length:8},()=>new Float64Array(64));
+  const sectorSin = new Float64Array(8), sectorCos = new Float64Array(8);
+  const sectorSat = new Float64Array(8), sectorWeight = new Float64Array(8);
+  const sectorCount = new Int32Array(8);
+  const rad = Math.PI/180;
+  for(let i=0;i<n;i++){
+    const s = sArr[i], l = lArr[i], c = cArr[i];
+    const bin = Math.min(63, Math.max(0, Math.floor(l*64)));
+    if(s < QUANT_NEUTRAL_SAT || l < QUANT_NEUTRAL_LIGHT){
+      neutralHist[bin] += 1;
+      continue;
+    }
+    const w = Math.max(c, 1e-6);
+    if(layout === "dynamic"){
+      const hb = Math.min(71, Math.max(0, Math.floor(hArr[i]/5)));
+      hueHist[hb] += w;
+    }else{
+      const sec = ghibliSector(hArr[i]);
+      sectorHist[sec][bin] += w;
+      sectorSin[sec] += Math.sin(hArr[i]*rad)*w;
+      sectorCos[sec] += Math.cos(hArr[i]*rad)*w;
+      sectorSat[sec] += s*w;
+      sectorWeight[sec] += w;
+      sectorCount[sec]++;
+    }
+  }
+
+  const familyOfPixel = new Int8Array(n).fill(-1);
+  const families = [];
+  if(layout === "fixed"){
+    const order = [];
+    for(let sec=0;sec<8;sec++) if(sectorCount[sec] > 0) order.push(sec);
+    order.sort((a,b)=>sectorWeight[b]-sectorWeight[a]);
+    const selected = order.slice(0, Math.min(pairs-1, order.length));
+    const familyOfSector = new Int8Array(8).fill(-1);
+    selected.forEach((sec, index)=>{
+      familyOfSector[sec] = index;
+      families.push({
+        hist: sectorHist[sec], sin: sectorSin[sec], cos: sectorCos[sec],
+        sat: sectorSat[sec], weight: sectorWeight[sec], count: sectorCount[sec],
+      });
+    });
+    for(let sec=0;sec<8;sec++){
+      if(familyOfSector[sec] >= 0 || !selected.length) continue;
+      let best = selected[0], bestD = 360;
+      for(const s of selected){
+        let d = Math.abs(GHIBLI_SECTOR_CENTRES[sec] - GHIBLI_SECTOR_CENTRES[s]);
+        if(d > 180) d = 360-d;
+        if(d < bestD){ bestD = d; best = s; }
+      }
+      familyOfSector[sec] = selected.indexOf(best);
+    }
+    for(let i=0;i<n;i++){
+      if(sArr[i] < QUANT_NEUTRAL_SAT || lArr[i] < QUANT_NEUTRAL_LIGHT) continue;
+      familyOfPixel[i] = familyOfSector[ghibliSector(hArr[i])];
+    }
+  }else{
+    const centers = ghibliCentersFromHist(hueHist, Math.max(0, pairs-1));
+    if(centers.length){
+      const stats = centers.map(()=>({
+        hist:new Float64Array(64), sin:0, cos:0, sat:0, weight:0, count:0,
+      }));
+      for(let i=0;i<n;i++){
+        if(sArr[i] < QUANT_NEUTRAL_SAT || lArr[i] < QUANT_NEUTRAL_LIGHT) continue;
+        const h = hArr[i];
+        let fi = 0, bestD = Infinity;
+        for(let c=0;c<centers.length;c++){
+          let d = Math.abs(h-centers[c]);
+          if(d > 180) d = 360-d;
+          if(d < bestD){ bestD = d; fi = c; }
+        }
+        familyOfPixel[i] = fi;
+        const st = stats[fi];
+        const w = Math.max(cArr[i], 1e-6);
+        const bin = Math.min(63, Math.max(0, Math.floor(lArr[i]*64)));
+        st.hist[bin] += w;
+        st.sin += Math.sin(h*rad)*w;
+        st.cos += Math.cos(h*rad)*w;
+        st.sat += sArr[i]*w;
+        st.weight += w;
+        st.count++;
+      }
+      const remap = new Int8Array(stats.length).fill(-1);
+      for(let fi=0;fi<stats.length;fi++){
+        if(stats[fi].count > 0){
+          remap[fi] = families.length;
+          families.push(stats[fi]);
+        }
+      }
+      for(let i=0;i<n;i++){
+        if(familyOfPixel[i] >= 0) familyOfPixel[i] = remap[familyOfPixel[i]];
+      }
+    }
+  }
+
+  const palette = [];
+  const addEntry = (rgb, light, family) => {
+    const index = palette.length;
+    palette.push({r:rgb[0], g:rgb[1], b:rgb[2], light, family});
+    return index;
+  };
+
+  // Neutral pair: warm light (stone/paper) and cool shadow (frame/cloth).
+  const neutralModes = ghibliModes(neutralHist, shadow);
+  const neutralLightL = Math.min(1, Math.max(0.80, neutralModes.hi + 0.02*shadow));
+  const neutralShadowL = Math.max(0, Math.min(0.45, neutralModes.lo - 0.02*shadow));
+  const neutralLight = mixRGB(hslToRgb(45, 0.05 + 0.05*tint, neutralLightL), [255,246,226], 0.05*tint);
+  const neutralShadow = mixRGB(hslToRgb(215, 0.06 + 0.06*tint, neutralShadowL), [55, 80, 120], 0.10*tint);
+  const neutralShadowIndex = addEntry(neutralShadow, neutralShadowL, 0);
+  const neutralLightIndex = addEntry(neutralLight, neutralLightL, 0);
+  const neutralThreshold = Math.max(0.02, Math.min(0.98,
+    (neutralModes.lo + neutralModes.hi)/2 + (shadow-0.5)*0.14));
+
+  const pairInfo = [];
+  for(let fi=0;fi<families.length;fi++){
+    const fam = families[fi];
+    const modes = ghibliModes(fam.hist, shadow);
+    let hue = Math.atan2(fam.sin, fam.cos)*180/Math.PI;
+    if(hue < 0) hue += 360;
+    const sMean = fam.weight > 0 ? fam.sat/fam.weight : 0;
+    const sBase = Math.min(1, sMean*saturation);
+    let lightL = Math.min(1, modes.hi + 0.02*shadow);
+    let shadowL = Math.max(0, modes.lo - 0.08*shadow);
+    if(shadowL > lightL - 0.06) shadowL = Math.max(0, lightL - 0.08);
+    const lightS = Math.min(1, sBase*(0.95 + 0.05*tint));
+    const shadowS = Math.min(1, sBase*(1.10 + 0.15*tint));
+    const light = mixRGB(hslToRgb(hue, lightS, lightL), [255,244,218], 0.05*tint);
+    const dark = mixRGB(hslToRgb(hue, shadowS, shadowL), [50, 75, 115], 0.10*tint);
+    const shadowIndex = addEntry(dark, shadowL, fi+1);
+    const lightIndex = addEntry(light, lightL, fi+1);
+    const threshold = Math.max(0.02, Math.min(0.98,
+      (modes.lo + modes.hi)/2 + (shadow-0.5)*0.14));
+    pairInfo.push({shadowIndex, lightIndex, threshold});
+  }
+
+  const idx = new Uint8Array(n);
+  for(let i=0;i<n;i++){
+    const s = sArr[i], l = lArr[i];
+    if(s < QUANT_NEUTRAL_SAT || l < QUANT_NEUTRAL_LIGHT){
+      idx[i] = l < neutralThreshold ? neutralShadowIndex : neutralLightIndex;
+      continue;
+    }
+    const family = familyOfPixel[i];
+    if(family < 0 || !pairInfo[family]){
+      idx[i] = l < neutralThreshold ? neutralShadowIndex : neutralLightIndex;
+      continue;
+    }
+    const pair = pairInfo[family];
+    idx[i] = l < pair.threshold ? pair.shadowIndex : pair.lightIndex;
+  }
+
+  if(minRegion > 1) removeSmallRegions(idx, ww, wh, palette.length, minRegion);
+  const cleaned = smoothTraceIndices(idx, ww, wh, palette.length, smooth);
+
+  let outlineMask = null, outlineColor = null;
+  if(outline){
+    outlineMask = new Uint8Array(n);
+    let darkest = palette[0];
+    for(const e of palette) if(e.light < darkest.light) darkest = e;
+    outlineColor = [
+      Math.max(0, Math.round(darkest.r*0.35)),
+      Math.max(0, Math.round(darkest.g*0.35)),
+      Math.max(0, Math.round(darkest.b*0.35)),
+    ];
+    for(let y=0;y<wh;y++){
+      for(let x=0;x<ww;x++){
+        const here = palette[cleaned[y*ww+x]];
+        let edge = false;
+        for(let dy=-outlineWidth;dy<=outlineWidth && !edge;dy++){
+          const yy = y+dy;
+          if(yy < 0 || yy >= wh) continue;
+          for(let dx=-outlineWidth;dx<=outlineWidth;dx++){
+            const xx = x+dx;
+            if(xx < 0 || xx >= ww) continue;
+            if(palette[cleaned[yy*ww+xx]].family !== here.family){ edge = true; break; }
+          }
+        }
+        if(edge) outlineMask[y*ww+x] = 1;
+      }
+    }
+  }
+
+  const out = new Uint8Array(W*H*3);
+  const paint = (dst, sx, sy) => {
+    const src = sy*ww+sx;
+    if(outlineMask && outlineMask[src]){
+      out[dst*3] = outlineColor[0]; out[dst*3+1] = outlineColor[1]; out[dst*3+2] = outlineColor[2];
+    }else{
+      const c = palette[cleaned[src]];
+      out[dst*3] = c.r; out[dst*3+1] = c.g; out[dst*3+2] = c.b;
+    }
+  };
+  if(ww === W && wh === H){
+    for(let i=0;i<W*H;i++) paint(i, i%ww, (i/ww)|0);
+  }else{
+    for(let y=0;y<H;y++){
+      const sy = Math.min(wh-1, Math.floor(y*wh/H));
+      for(let x=0;x<W;x++){
+        paint(y*W+x, Math.min(ww-1, Math.floor(x*ww/W)), sy);
+      }
+    }
   }
   return out;
 }
@@ -437,16 +1415,18 @@ function filmLook(rgb,W,H,p,opts={}){
   return out;
 }
 
-function gaussianKernel(sigma){
-  const r = Math.max(1, Math.ceil(3*sigma));
+function gaussianKernel(sigma, radius){
+  const r = radius > 0
+    ? Math.min(64, Math.max(1, Math.floor(radius)))
+    : Math.max(1, Math.ceil(3*sigma));
   const k = [];
   let s = 0;
   for(let i=-r;i<=r;i++){ const v = Math.exp(-0.5*(i/sigma)*(i/sigma)); k.push(v); s+=v; }
   return {k:k.map(v=>v/s), r};
 }
-function gaussianBlur(gray, w, h, sigma){
+function gaussianBlur(gray, w, h, sigma, radius){
   if(!(sigma>0)) return Uint8Array.from(gray);
-  const {k, r} = gaussianKernel(sigma);
+  const {k, r} = gaussianKernel(sigma, radius);
   const tmp = new Float64Array(w*h), out = new Uint8Array(w*h);
   for(let y=0;y<h;y++) for(let x=0;x<w;x++){
     let a=0; for(let i=-r;i<=r;i++){ const xx=Math.min(w-1,Math.max(0,x+i)); a+=gray[y*w+xx]*k[i+r]; } tmp[y*w+x]=a;
@@ -481,8 +1461,8 @@ function mapRGBPlanes(rgb,w,h,fn){
 function unsharpMaskRGB(rgb,w,h,amount,sigma){
   return mapRGBPlanes(rgb,w,h,plane=>unsharpMask(plane,w,h,amount,sigma));
 }
-function gaussianBlurRGB(rgb,w,h,sigma){
-  return mapRGBPlanes(rgb,w,h,plane=>gaussianBlur(plane,w,h,sigma));
+function gaussianBlurRGB(rgb,w,h,sigma,radius){
+  return mapRGBPlanes(rgb,w,h,plane=>gaussianBlur(plane,w,h,sigma,radius));
 }
 
 // ---- ordered dither ----
@@ -623,6 +1603,64 @@ const DEFS = {
       params:[{k:"amount",label:"amount",type:"number",def:0.5,step:"0.05"}],
       contract:{formula:"avg + (channel - avg) * (1 + amount * (1 - saturation)), saturation = (max - min) / max, per pixel",
         channelRange:"round and clamp to 0..255"}, hasIn:true, hasOut:true},
+  quantize:{title:"Color quantize", operation:"hsl_hue_family_quantization", group:"pre", desc:"N colours · hue-family palette",
+      params:[{k:"colors",label:"colors",type:"number",def:10,min:2,max:64},
+        {k:"saturation",label:"saturation gain",type:"number",def:1.3,min:0,max:2.5,step:"0.05"},
+        {k:"denoise",label:"prefilter",type:"select",opts:["off","3×3 median","5×5 median"],def:"3×3 median"},
+        {k:"minRegion",label:"min region (px)",type:"number",def:12,min:0,max:100000,step:"1"}],
+      contract:{algorithm:"HSL hue-family palette quantisation with hue-first assignment",
+        families:["red 340-20", "orange 20-80", "green 80-170", "blue 170-250", "magenta 250-340"],
+        neutrals:"saturation < 0.12 or lightness < 0.10",
+        familyWeight:"sum of HSL chroma (max - min) over sampled pixels; a family is eligible at 1% of total chroma",
+        slots:"at most min(3, floor(colours / 4)) neutral tones; one slot per eligible hue family, the rest distributed by square root of family weight",
+        tones:"within each family, 1D farthest-point clustering on HSL lightness (64-bin chroma-weighted histogram, 0.06 minimum separation) picks distinct lightness levels",
+        representatives:"circular chroma-weighted mean hue, mean saturation x the saturation gain (default 1.3) capped at 0.85, chroma-weighted mean lightness",
+        assignment:"neutral pixels take the nearest neutral lightness; chromatic pixels stay inside their hue family and take the nearest family lightness",
+        prefilter:"per-channel 3x3 or 5x5 median before hue-family extraction and assignment; off disables it",
+        cleanup:"connected components of one palette colour smaller than minRegion pixels are recoloured to the dominant neighbouring palette colour (0 = off); a 3x3 majority filter on palette indices is applied last",
+        colorCount:"clamped to 2..64"},
+      hasIn:true, hasOut:true},
+  trace:   {title:"Vector trace", operation:"raster_vector_trace", group:"pre", desc:"flat regions · clean edges",
+      params:[{k:"colors",label:"colors",type:"number",def:12,min:2,max:32},
+        {k:"scale",label:"working scale (%)",type:"number",def:34,min:5,max:100,step:"1"},
+        {k:"minRegion",label:"min region (px)",type:"number",def:24,min:0,max:100000,step:"1"},
+        {k:"smooth",label:"edge smoothing",type:"number",def:1,min:0,max:4,step:"1"},
+        {k:"contrast",label:"contrast",type:"number",def:0.35,min:0,max:1,step:"0.05"},
+        {k:"vibrance",label:"vibrance",type:"number",def:0.6,min:0,max:1.5,step:"0.05"},
+        {k:"saturation",label:"palette saturation",type:"number",def:1.3,min:0,max:2.5,step:"0.05"}],
+      contract:{algorithm:"raster vector-trace approximation (flat-fill regions, no SVG)",
+        stages:["area downscale to working scale", "vibrance", "S-curve tone", "5x5 median", "hue-family palette quantization", "min-region cleanup", "edge-smoothing majority passes", "nearest-neighbour upscale"],
+        workingScale:"percentage of the input's longest side; the working longest side is clamped to 256..4096 px and never upscaled, and the output returns to the input dimensions",
+        minRegion:"regions smaller than this many working-resolution pixels are merged into their dominant neighbour; 0 = off",
+        edgeSmoothing:"extra 3x3 majority passes on palette indices after quantization",
+        output:"rgb8 raster suitable for JPEG/PNG; no vector paths or SVG are produced",
+        limitations:"only simplifies colours and regions present in the source; it cannot invent art-directed colours or shapes"},
+      hasIn:true, hasOut:true},
+  inkcolor:{title:"Ink and Color", operation:"ink_and_color_trace", group:"pre", desc:"light/shadow pairs · optional outline",
+      params:[{k:"pairs",label:"tone pairs",type:"number",def:12,min:2,max:16},
+        {k:"sectors",label:"sector layout",type:"select",opts:["fixed","dynamic"],def:"dynamic"},
+        {k:"scale",label:"working scale (%)",type:"number",def:100,min:5,max:100,step:"1"},
+        {k:"minRegion",label:"min region (px)",type:"number",def:12,min:0,max:100000,step:"1"},
+        {k:"smooth",label:"edge smoothing",type:"number",def:0,min:0,max:4,step:"1"},
+        {k:"contrast",label:"contrast",type:"number",def:0.6,min:0,max:1,step:"0.05"},
+        {k:"vibrance",label:"vibrance",type:"number",def:0.7,min:0,max:1.5,step:"0.05"},
+        {k:"saturation",label:"palette saturation",type:"number",def:1.2,min:0,max:2.5,step:"0.05"},
+        {k:"shadow",label:"shadow strength",type:"number",def:0.45,min:0,max:1,step:"0.05"},
+        {k:"tint",label:"shadow tint",type:"number",def:0.5,min:0,max:1,step:"0.05"},
+        {k:"outline",label:"dark outline",type:"checkbox",def:true},
+        {k:"outlineWidth",label:"outline width (working px)",type:"number",def:1,min:1,max:4,step:"1"}],
+      contract:{algorithm:"Ink and Color raster two-tone trace with fixed or dynamic hue families",
+        pairs:"one neutral pair plus the most populous hue families; every selected family gets exactly one light and one shadow colour",
+        sectorLayout:"fixed uses the eight fixed HSL sectors below; dynamic clusters the image's chromatic hues with weighted farthest-point seeding and circular 1D k-means, merging centres closer than 8 degrees",
+        hueSectors:[[340,20],[20,50],[50,80],[80,150],[150,190],[190,230],[230,280],[280,340]],
+        tones:"within each family, two lightness modes from a chroma-weighted histogram; a minimum separation plus shadow strength forces a light/shadow pair",
+        toneBias:"shadows are darkened, slightly cooler and more saturated; lights are warmer and a little less saturated; the neutral pair is warm light plus cool blue-gray shadow",
+        assignment:"family by hue sector or dynamic cluster, then light or shadow by the smoothed lightness against that family's threshold",
+        cleanup:"min-region merge, majority edge smoothing, optional dark outline around palette-index boundaries",
+        outline:"outline width is measured in working-resolution pixels; the outline colour is a very dark version of the darkest palette entry and is drawn only between different colour families, not between a family's light and shadow",
+        output:"rgb8 raster suitable for JPEG/PNG; no SVG paths are produced",
+        limitations:"hue families can merge materials that share a hue; the two-tone sky bands by design"},
+      hasIn:true, hasOut:true},
   superia:  {title:"Fuji Superia 400", operation:"film_look_fuji_superia_400", group:"pre", desc:"punchy greens · grain",
       params:[{k:"autoBalance",label:"auto balance",type:"number",def:0.55,step:"0.05"},
         {k:"autoContrast",label:"auto contrast",type:"number",def:0.56,step:"0.05"},
@@ -759,9 +1797,21 @@ const DEFS = {
       contract:{formula:"round(clamp((input - 128) * contrast + 128 + brightness * 255, 0, 255))",
         channels:"element-wise, applied per sample; accepts gray8 or interleaved rgb8 and preserves the input colour space",
         brightnessUnits:"fraction of full-scale (255)"}, hasIn:true, hasOut:true},
+  scurve:  {title:"S-curve tone", operation:"s_curve_tone", group:"pre", desc:"low · medium · high",
+      params:[{k:"preset",label:"preset",type:"select",opts:["low","medium","high"],def:"medium"}],
+      contract:{formula:"normalized Rec.709 luma v -> v + strength * (v*v*(3-2*v) - v), then RGB is scaled by curvedLuma / v",
+        presets:{low:0.15, medium:0.35, high:0.65},
+        channels:"luma-preserving on rgb8 (the same gain is applied to R, G and B, so neutrals stay neutral); applied directly on gray8",
+        colorSpace:"accepts rgb8 or gray8 and preserves the input colour space",
+        clamping:"round and clamp to 0..255",
+        strength:"fixed presets; low is subtle, high is strong"},
+      hasIn:true, hasOut:true},
   blur:    {title:"Gaussian blur", operation:"gaussian_blur", group:"pre", desc:"soften before diffuse",
-      params:[{k:"sigma",label:"sigma px",type:"number",def:0.8,step:"0.1"}],
-            contract:{kernel:"separable Gaussian",radius:"max(1, ceil(3 * sigma))",
+      params:[{k:"sigma",label:"sigma px",type:"number",def:0.8,step:"0.1"},
+        {k:"radius",label:"kernel radius (0 = auto)",type:"number",def:0,min:0,max:64,step:"1"}],
+            contract:{kernel:"separable Gaussian",radius:"explicit kernel radius (0 = auto); otherwise max(1, ceil(3 * sigma))",
+              kernelSize:"2 * effectiveRadius + 1 samples per axis, where effectiveRadius is the explicit radius or max(1, ceil(3 * sigma))",
+              radiusOverride:"a smaller radius truncates the Gaussian support; a larger one only adds negligible tails because sigma sets the weights",
               weights:"exp(-0.5 * (offset / sigma)^2), normalized to sum to 1",
               boundary:"replicate edge pixels",intermediate:"retain floating-point horizontal pass; round and clamp after vertical pass",
               nonpositiveSigma:"identity",
@@ -906,18 +1956,90 @@ function applyPan(){
 }
 
 // Drag the background to pan the canvas (nodes stay put relative to canvas).
-// Node headers stop propagation via their own pointer handlers, so a drag
-// starting on a node moves the node, not the canvas.
-stageWrap.addEventListener("pointerdown", e=>{
-  if(e.target.closest(".node") || e.target.closest(".port") || e.target.closest("#wires")) return;
+// Window-level listeners and cleanup before each new drag make a missed
+// pointerup harmless: previously the old pointermove listener stayed attached
+// and the node/canvas kept following the mouse.
+let stageDrag = null;
+function endStageDrag(){
+  if(!stageDrag) return;
+  stageDrag = null;
+  stageWrap.classList.remove("panning");
+  window.removeEventListener("pointermove", moveStageDrag);
+  window.removeEventListener("pointerup", endStageDrag);
+  window.removeEventListener("pointercancel", endStageDrag);
+  window.removeEventListener("mouseup", endStageDrag);
+  window.removeEventListener("pointerleave", endStageDrag);
+  window.removeEventListener("blur", endStageDrag);
+}
+function moveStageDrag(e){
+  if(!stageDrag || e.pointerId !== stageDrag.pointerId) return;
+  if(e.buttons === 0){ endStageDrag(); return; }
+  panX = stageDrag.ox + e.clientX - stageDrag.sx;
+  panY = stageDrag.oy + e.clientY - stageDrag.sy;
+  applyPan();
+}
+function startStageDrag(e){
+  endStageDrag();
   stageWrap.classList.add("panning");
   try { stageWrap.setPointerCapture(e.pointerId); } catch(_){ /* synthetic events */ }
-  const sx=e.clientX, sy=e.clientY, ox=panX, oy=panY;
-  const mv = ev=>{ panX=ox+ev.clientX-sx; panY=oy+ev.clientY-sy; applyPan(); };
-  const up = ()=>{ stageWrap.classList.remove("panning");
-    stageWrap.removeEventListener("pointermove",mv); stageWrap.removeEventListener("pointerup",up); };
-  stageWrap.addEventListener("pointermove",mv); stageWrap.addEventListener("pointerup",up);
+  stageDrag = {pointerId:e.pointerId, sx:e.clientX, sy:e.clientY, ox:panX, oy:panY};
+  window.addEventListener("pointermove", moveStageDrag);
+  window.addEventListener("pointerup", endStageDrag);
+  window.addEventListener("pointercancel", endStageDrag);
+  window.addEventListener("mouseup", endStageDrag);
+  window.addEventListener("pointerleave", endStageDrag);
+  window.addEventListener("blur", endStageDrag);
+}
+stageWrap.addEventListener("pointerdown", e=>{
+  if(e.target.closest(".node") || e.target.closest(".port") || e.target.closest("#wires")) return;
+  if(e.pointerType === "mouse" && e.button !== 0) return;
+  e.preventDefault();
+  startStageDrag(e);
 });
+
+// Node dragging shares the same cleanup model. The position is committed to
+// history only when the drag actually moved the node.
+let nodeDrag = null;
+function endNodeDrag(){
+  if(!nodeDrag) return;
+  const drag = nodeDrag;
+  nodeDrag = null;
+  window.removeEventListener("pointermove", moveNodeDrag);
+  window.removeEventListener("pointerup", endNodeDrag);
+  window.removeEventListener("pointercancel", endNodeDrag);
+  window.removeEventListener("mouseup", endNodeDrag);
+  window.removeEventListener("pointerleave", endNodeDrag);
+  window.removeEventListener("blur", endNodeDrag);
+  if(drag.moved && drag.el.isConnected){
+    const cur = {x:drag.el.offsetLeft, y:drag.el.offsetTop};
+    drag.el.style.left = drag.ox+"px"; drag.el.style.top = drag.oy+"px";
+    pushHistory();
+    drag.el.style.left = cur.x+"px"; drag.el.style.top = cur.y+"px";
+    drawWires();
+  }
+}
+function moveNodeDrag(e){
+  if(!nodeDrag || e.pointerId !== nodeDrag.pointerId) return;
+  if(e.buttons === 0){ endNodeDrag(); return; }
+  nodeDrag.moved = true;
+  nodeDrag.el.style.left = (nodeDrag.ox + e.clientX - nodeDrag.sx)+"px";
+  nodeDrag.el.style.top = (nodeDrag.oy + e.clientY - nodeDrag.sy)+"px";
+  drawWires();
+}
+function startNodeDrag(el, hdr, e){
+  if(e.pointerType === "mouse" && e.button !== 0) return;
+  endNodeDrag();
+  if(!e.target.closest("button, .dot")) e.preventDefault();
+  try { hdr.setPointerCapture(e.pointerId); } catch(_){ /* synthetic events */ }
+  nodeDrag = {el, pointerId:e.pointerId, sx:e.clientX, sy:e.clientY,
+    ox:el.offsetLeft, oy:el.offsetTop, moved:false};
+  window.addEventListener("pointermove", moveNodeDrag);
+  window.addEventListener("pointerup", endNodeDrag);
+  window.addEventListener("pointercancel", endNodeDrag);
+  window.addEventListener("mouseup", endNodeDrag);
+  window.addEventListener("pointerleave", endNodeDrag);
+  window.addEventListener("blur", endNodeDrag);
+}
 
 function log(msg){ statusEl.textContent = msg; }
 
@@ -934,6 +2056,7 @@ function clearOutput(node, message="Running…"){
   canvas.hidden=true;
   node.lastConfig=null;
   node.el.querySelector('[data-output="copy-config"]').disabled=true;
+  node.el.querySelector('[data-output="save-png"]').disabled=true;
   setOutputState(node,{chain:"—",meta:"Running",message});
 }
 
@@ -963,6 +2086,7 @@ function addNodeRaw(type, x, y, id, params){
   if(type==="input") body += `<label>file<input data-k="file" type="file" accept="image/*"></label><canvas class="input-preview" data-input="preview" hidden></canvas>`;
   if(type==="output") body += `<div class="output-content">
     <div class="output-actions"><button type="button" data-output="copy-config" disabled>Copy last-run config</button>
+      <button type="button" data-output="save-png" disabled>Save PNG</button>
       <span class="copy-status" data-output="copy-status" aria-live="polite"></span></div>
     <label>Result</label>
     <label class="output-zoom">zoom<input data-k="zoom" type="range" min="0.1" max="4" step="any" value="1"><output data-output="zoom-label">100%</output></label>
@@ -1000,6 +2124,20 @@ function addNodeRaw(type, x, y, id, params){
         log(`Could not copy config: ${err.message}`);
       }
     });
+    el.querySelector('[data-output="save-png"]').addEventListener("click", e=>{
+      e.stopPropagation();
+      const panel=el.querySelector('[data-output="panel"]');
+      if(!panel || panel.hidden){ log("Run the pipeline before saving a PNG."); return; }
+      const link=document.createElement("a");
+      link.download="lofi-preview.png";
+      try{
+        link.href=panel.toDataURL("image/png");
+        link.click();
+        log(`Saved ${node.def.title} as PNG.`);
+      }catch(err){
+        log(`Could not save PNG: ${err.message}`);
+      }
+    });
   }
   // reflect restored params in the inputs
   el.querySelectorAll("[data-k]").forEach(inp=>{
@@ -1029,22 +2167,8 @@ function addNodeRaw(type, x, y, id, params){
   // drag (position changes are history-tracked on release)
   const hdr = el.querySelector("header");
   hdr.addEventListener("pointerdown", e=>{
-    if(e.target.classList.contains("port")) return;
-    try { hdr.setPointerCapture(e.pointerId); } catch(_){ /* synthetic events */ }
-    const sx=e.clientX, sy=e.clientY, ox=el.offsetLeft, oy=el.offsetTop;
-    let moved = false;
-    const mv = ev=>{ moved = true; el.style.left=(ox+ev.clientX-sx)+"px"; el.style.top=(oy+ev.clientY-sy)+"px"; drawWires(); };
-    const up = ()=>{
-      hdr.removeEventListener("pointermove",mv); hdr.removeEventListener("pointerup",up);
-      if(moved){ // commit: snapshot before the move, so undo restores it
-        const cur = {x:el.offsetLeft, y:el.offsetTop};
-        el.style.left=ox+"px"; el.style.top=oy+"px";
-        pushHistory();
-        el.style.left=cur.x+"px"; el.style.top=cur.y+"px";
-        drawWires();
-      }
-    };
-    hdr.addEventListener("pointermove",mv); hdr.addEventListener("pointerup",up);
+    if(e.target.closest(".port, .del, .dot")) return;
+    startNodeDrag(el, hdr, e);
   });
   el.addEventListener("click", e=>{
     document.querySelectorAll(".node").forEach(n=>n.classList.remove("selected"));
@@ -1236,6 +2360,9 @@ function buildPipelineConfig(outputNode){
   const portContracts={
     input:{inputs:[],outputs:[{id:"output",dataType:"image/rgb8-interleaved"}]},
     vibrance:{inputs:[{id:"input",dataType:"image/rgb8-interleaved"}],outputs:[{id:"output",dataType:"image/rgb8-interleaved"}]},
+    quantize:{inputs:[{id:"input",dataType:"image/rgb8-interleaved"}],outputs:[{id:"output",dataType:"image/rgb8-interleaved"}]},
+    trace:{inputs:[{id:"input",dataType:"image/rgb8-interleaved"}],outputs:[{id:"output",dataType:"image/rgb8-interleaved"}]},
+    inkcolor:{inputs:[{id:"input",dataType:"image/rgb8-interleaved"}],outputs:[{id:"output",dataType:"image/rgb8-interleaved"}]},
     superia:{inputs:[{id:"input",dataType:"image/rgb8-interleaved"}],outputs:[{id:"output",dataType:"image/rgb8-interleaved"}]},
     portra:{inputs:[{id:"input",dataType:"image/rgb8-interleaved"}],outputs:[{id:"output",dataType:"image/rgb8-interleaved"}]},
     kodachrome:{inputs:[{id:"input",dataType:"image/rgb8-interleaved"}],outputs:[{id:"output",dataType:"image/rgb8-interleaved"}]},
@@ -1244,6 +2371,7 @@ function buildPipelineConfig(outputNode){
     grayscale:{inputs:[{id:"input",dataType:"image/rgb8-interleaved"}],outputs:[{id:"output",dataType:"image/gray8"}]},
     resize:{inputs:[{id:"input",dataType:"image/gray8"}],outputs:[{id:"output",dataType:"image/gray8"}]},
     tone:{inputs:[{id:"input",acceptedDataTypes:["image/gray8","image/rgb8-interleaved"]}],outputs:[{id:"output",acceptedDataTypes:["image/gray8","image/rgb8-interleaved"]}]},
+    scurve:{inputs:[{id:"input",acceptedDataTypes:["image/gray8","image/rgb8-interleaved"]}],outputs:[{id:"output",acceptedDataTypes:["image/gray8","image/rgb8-interleaved"]}]},
     blur:{inputs:[{id:"input",acceptedDataTypes:["image/gray8","image/rgb8-interleaved"]}],outputs:[{id:"output",acceptedDataTypes:["image/gray8","image/rgb8-interleaved"]}]},
     clahe:{inputs:[{id:"input",dataType:"image/gray8"}],outputs:[{id:"output",dataType:"image/gray8"}]},
     sharpen:{inputs:[{id:"input",acceptedDataTypes:["image/gray8","image/rgb8-interleaved"]}],outputs:[{id:"output",acceptedDataTypes:["image/gray8","image/rgb8-interleaved"]}]},
@@ -1257,9 +2385,12 @@ function buildPipelineConfig(outputNode){
   };
   const parameterNames={
     input:{source:"source"},
+    quantize:{colors:"colorCount",saturation:"saturationGain",denoise:"prefilter",minRegion:"minRegionPixels"},
+    trace:{colors:"colorCount",scale:"workingScalePercent",minRegion:"minRegionPixels",smooth:"edgeSmoothingPasses",contrast:"sCurveStrength",vibrance:"vibranceAmount",saturation:"paletteSaturationGain"},
+    inkcolor:{pairs:"tonePairs",sectors:"hueSectorLayout",scale:"workingScalePercent",minRegion:"minRegionPixels",smooth:"edgeSmoothingPasses",contrast:"sCurveStrength",vibrance:"vibranceAmount",saturation:"paletteSaturationGain",shadow:"shadowStrength",tint:"shadowTint",outline:"darkOutline",outlineWidth:"outlineWidthPixels"},
     resize:{w:"maxWidth",h:"maxHeight",maintainAspect:"maintainAspectRatio",method:"resamplingMethod"},
     tone:{contrast:"contrastGain",brightness:"brightness"},
-    blur:{sigma:"sigmaPixels"},
+    blur:{sigma:"sigmaPixels",radius:"kernelRadius"},
     clahe:{clip:"clipLimit",tiles:"tilesPerAxis"},
     sharpen:{amount:"amount",sigma:"sigmaPixels"},
     bayer:{size:"matrixSize"},
@@ -1474,6 +2605,9 @@ function paintInputPreview(node, im){
 async function execChain(chain){
   chain = chain.filter(n=>!n.bypassed);
   let rgb=null, W=0, H=0, gray=null, w=0, h=0, mono=null, prev=null;
+  const requireGray = name => {
+    if(!gray) throw new Error(`${name} needs grayscale upstream; add a Grayscale node before it`);
+  };
   for(const node of chain){
     const p = node.params;
     switch(node.type){
@@ -1487,6 +2621,20 @@ async function execChain(chain){
       case "vibrance": {
         if(!rgb || gray) throw new Error("Vibrance must come after Input and before Grayscale");
         rgb = vibranceRGB(rgb,p.amount??0.5); break;
+      }
+      case "quantize": {
+        if(!rgb || gray) throw new Error("Color quantize must come after Input and before Grayscale");
+        rgb = quantizeColors(rgb,W,H,p.colors??10,p.saturation??1.3,
+          p.denoise === "5×5 median" ? 2 : p.denoise === "3×3 median" ? 1 : 0,
+          p.minRegion??12); break;
+      }
+      case "trace": {
+        if(!rgb || gray) throw new Error("Vector trace must come after Input and before Grayscale");
+        rgb = traceRGB(rgb,W,H,p); break;
+      }
+      case "inkcolor": {
+        if(!rgb || gray) throw new Error("Ink and Color must come after Input and before Grayscale");
+        rgb = ghibliRGB(rgb,W,H,p); break;
       }
       case "superia": {
         if(!rgb || gray) throw new Error("Fuji Superia 400 must come after Input and before Grayscale");
@@ -1532,9 +2680,15 @@ async function execChain(chain){
         if(rgb){ rgb = toneAdjust(rgb,p.contrast??1.05,(p.brightness??0)); break; }
         throw new Error("Tone needs an image upstream");
       }
+      case "scurve": {
+        const strength = SCURVE_PRESETS[p.preset] ?? SCURVE_PRESETS.medium;
+        if(gray){ gray = sCurveGray(gray, strength); mono=null; break; }
+        if(rgb){ rgb = sCurveRGB(rgb, strength); break; }
+        throw new Error("S-curve tone needs an image upstream");
+      }
       case "blur": {
-        if(gray){ gray = gaussianBlur(gray,w,h,p.sigma??0.8); mono=null; break; }
-        if(rgb){ rgb = gaussianBlurRGB(rgb,W,H,p.sigma??0.8); break; }
+        if(gray){ gray = gaussianBlur(gray,w,h,p.sigma??0.8,p.radius??0); mono=null; break; }
+        if(rgb){ rgb = gaussianBlurRGB(rgb,W,H,p.sigma??0.8,p.radius??0); break; }
         throw new Error("Blur needs an image upstream");
       }
       case "clahe": {
@@ -1547,19 +2701,21 @@ async function execChain(chain){
         throw new Error("Sharpen needs an image upstream");
       }
       case "bayer": {
+        requireGray("Bayer dither");
         const sz = p.size || "4×4";
         const [mat, lv] = sz==="2×2" ? [BAYER2,4] : sz==="8×8" ? [BAYER8,64] : [BAYER4,16];
         mono=bayer(gray,w,h,mat,lv); break;
       }
-      case "threshold": mono=threshold(gray,w,h,p.level??128); break;
-      case "floyd": mono=floydSteinberg(gray,w,h,p.threshold??128,p.strength??0.9); break;
-      case "atkinson": mono=atkinson(gray,w,h,p.threshold??128); break;
+      case "threshold": requireGray("Threshold"); mono=threshold(gray,w,h,p.level??128); break;
+      case "floyd": requireGray("Floyd–Steinberg"); mono=floydSteinberg(gray,w,h,p.threshold??128,p.strength??0.9); break;
+      case "atkinson": requireGray("Atkinson"); mono=atkinson(gray,w,h,p.threshold??128); break;
       case "photo": {
+        requireGray("Photo Floyd");
         gray = toneAdjust(gray,p.contrast??1.15,0);
         mono = floydSteinberg(gray,w,h,p.threshold??128,p.strength??0.9);
         break;
       }
-      case "canny": mono=canny(gray,w,h,p.blur??2,p.low??80,p.high??160); break;
+      case "canny": requireGray("Canny"); mono=canny(gray,w,h,p.blur??2,p.low??80,p.high??160); break;
       case "output": break;
     }
   }
@@ -1586,6 +2742,8 @@ function paintResult(outputNode,res){
     }
   }
   ctx.putImageData(img,0,0);
+  const savePng=outputNode.el.querySelector('[data-output="save-png"]');
+  if(savePng) savePng.disabled=false;
   outputNode.resultSize={w:res.w,h:res.h};
   // Start at the default fit so the slider position shows the actual display scale.
   outputNode.params.zoom=Math.max(0.1,Math.min(1,OUTPUT_MAX_DIM/Math.max(res.w,res.h)));
